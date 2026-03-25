@@ -1,0 +1,16 @@
+# Данные (самое тяжелое)
+meg_data/
+mri_data/
+temp_build/
+
+# Служебные файлы IDE и Python
+.idea/
+.venv/
+__pycache__/
+*.iml
+
+# Архивы и лишнее
+*.rar
+*.zip
+debug
+Книги
