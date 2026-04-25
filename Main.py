@@ -1,7 +1,7 @@
 """
-MEG & MRI Joint Viewer — PyQt6 edition
+ФТ & МРТ Joint Viewer — PyQt6 edition
 ======================================
-MEG является ведущим датасетом. МРТ подгружается опционально как фоновый анатомический слой.
+ФТ является ведущим датасетом. МРТ подгружается опционально как фоновый анатомический слой.
 """
 
 from __future__ import annotations
@@ -18,14 +18,15 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QPushButton, QLabel, QFileDialog,
     QStatusBar, QGroupBox, QProgressBar,
-    QMessageBox, QFrame, QDoubleSpinBox
+    QMessageBox, QFrame, QDoubleSpinBox, QStackedWidget,
+    QToolButton, QMenu, QSlider
 )
-from PyQt6.QtGui import QPalette, QColor, QMouseEvent
+from PyQt6.QtGui import QPalette, QColor, QMouseEvent, QPainter, QFont
 
 from pyvistaqt import QtInteractor
 
-from Probe_mri import MRI
-from Probe_meg import MEG
+from mri import MRI
+from functional_tomogram import FT
 from Probe_sensors import Sensors
 
 
@@ -33,27 +34,27 @@ from Probe_sensors import Sensors
 # Workers
 # ─────────────────────────────────────────────────────────────────────────────
 
-class MegLoader(QObject):
+class FTLoader(QObject):
     progress = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, meg: MEG, sensors: Sensors, meg_path: str):
+    def __init__(self, ft: FT, sensors: Sensors, ft_path: str):
         super().__init__()
-        self._meg = meg
+        self._ft = ft
         self._sensors = sensors
-        self._meg_path = meg_path
+        self._ft_path = ft_path
         self.sensors_ok = False
 
     @pyqtSlot()
     def run(self):
         try:
-            self.progress.emit("Загрузка MEG-данных…")
-            ok = self._meg.load_data(self._meg_path)
+            self.progress.emit("Загрузка ФТ-данных…")
+            ok = self._ft.load_data(self._ft_path)
             if not ok:
-                self.finished.emit(False, "Не удалось загрузить MEG")
+                self.finished.emit(False, "Не удалось загрузить ФТ")
                 return
             self.progress.emit("Загрузка датчиков…")
-            self.sensors_ok = self._sensors.load_data(self._meg_path)
+            self.sensors_ok = self._sensors.load_data(self._ft_path)
             self.finished.emit(True, "")
         except Exception as exc:
             self.finished.emit(False, str(exc))
@@ -76,13 +77,13 @@ class MriLoader(QObject):
             self.finished.emit(False, str(exc))
 
 
-class MegFilterWorker(QObject):
+class FTFilterWorker(QObject):
     progress = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, meg: MEG, fmin: float, fmax: float):
+    def __init__(self, ft: FT, fmin: float, fmax: float):
         super().__init__()
-        self._meg = meg
+        self._ft = ft
         self.fmin = fmin
         self.fmax = fmax
 
@@ -90,35 +91,165 @@ class MegFilterWorker(QObject):
     def run(self):
         try:
             self.progress.emit(f"Применение фильтра {self.fmin}-{self.fmax} Гц...")
-            self._meg.update_power_grid(self.fmin, self.fmax)
+            self._ft.update_power_grid(self.fmin, self.fmax)
             self.finished.emit(True, "")
         except Exception as exc:
             self.finished.emit(False, str(exc))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Viewer
+# Placeholder widget — универсальная заглушка с подписью
+# ─────────────────────────────────────────────────────────────────────────────
+
+class PlaceholderWidget(QWidget):
+    """Серый прямоугольник с подписью — заглушка до реализации."""
+
+    def __init__(self, label: str, parent=None):
+        super().__init__(parent)
+        self._label = label
+        self.setMinimumSize(100, 60)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#1e1e1e"))
+        p.setPen(QColor("#555555"))
+        p.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        font = QFont()
+        font.setPixelSize(13)
+        p.setFont(font)
+        p.setPen(QColor("#666666"))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._label)
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SpectrumViewer — окно «Анализ спектров»
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SpectrumViewer(QWidget):
+    """
+    Окно анализа точных многоканальных спектров Фурье (рис. 8 ТЗ).
+
+    Структура:
+      • Верхняя панель (большой рисунок) — графики амплитуды спектра МЭГ
+        по активным каналам. Если отсчётов > 2000, отображается только
+        средняя амплитуда.
+      • Нижняя панель — три маленьких рисунка:
+          – слева:  маска активных каналов (выбор каналов)
+          – центр:  амплитуда спектра МЭГ на выбранной частоте
+          – справа: восстановленная одночастотная МЭГ в момент максимума
+                    мгновенной мощности + значение согласованности фаз
+
+    Пользователь выбирает частоту на большом графике → программа
+    восстанавливает МЭГ и переключается в окно МЭГ-анализа.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._build_ui()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        # ── Большой верхний рисунок: амплитуда спектра ──────────────────
+        self.spectrum_panel = PlaceholderWidget(
+            "Графики амплитуды спектра МЭГ в активных каналах\n"
+            "(заглушка — данные не загружены)\n\n"
+            "При числе отсчётов > 2000 отображается средняя амплитуда"
+        )
+        self.spectrum_panel.setMinimumHeight(220)
+        root.addWidget(self.spectrum_panel, stretch=3)
+
+        # ── Три маленьких рисунка внизу ─────────────────────────────────
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+
+        self.panel_mask = PlaceholderWidget(
+            "Маска\nдля активных\nканалов МЭГ"
+        )
+        self.panel_amplitude = PlaceholderWidget(
+            "Амплитуда\nспектра\nМЭГ"
+        )
+        self.panel_restored = PlaceholderWidget(
+            "Восстановленная\nодночастотная МЭГ,\nсогласованность фаз"
+        )
+
+        for w in (self.panel_mask, self.panel_amplitude, self.panel_restored):
+            w.setMinimumHeight(140)
+            bottom.addWidget(w, stretch=1)
+
+        bottom_widget = QWidget()
+        bottom_widget.setLayout(bottom)
+        root.addWidget(bottom_widget, stretch=1)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RawSignalViewer — окно сырых МЭГ-сигналов (заглушки)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class RawSignalViewer(QWidget):
+    """
+    Окно просмотра сырых МЭГ-данных.
+    Верхняя панель: временные ряды каналов.
+    Нижняя панель: 3 топографических карты (расположение датчиков / топоплот / топоплот).
+    Все панели — заглушки до подключения реальных данных.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._build_ui()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        # ── Верхняя панель: временные ряды ──────────────────────────────
+        self.waveform_panel = PlaceholderWidget(
+            "Временны́е ряды МЭГ-каналов\n(заглушка — данные не загружены)"
+        )
+        self.waveform_panel.setMinimumHeight(200)
+        root.addWidget(self.waveform_panel, stretch=2)
+
+        # ── Нижняя панель: три топокарты ────────────────────────────────
+        bottom = QHBoxLayout()
+        bottom.setSpacing(4)
+
+        self.topo_sensors = PlaceholderWidget("Датчики\n(расположение)")
+        self.topo_left    = PlaceholderWidget("Исходные значения\n(компонент A)")
+        self.topo_right   = PlaceholderWidget("МЭГ, построенная по датчикам \n(компонент B)")
+
+        for w in (self.topo_sensors, self.topo_left, self.topo_right):
+            w.setMinimumHeight(120)
+            bottom.addWidget(w, stretch=1)
+
+        bottom_widget = QWidget()
+        bottom_widget.setLayout(bottom)
+        root.addWidget(bottom_widget, stretch=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Viewer — ФТ + МРТ (основной)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class Viewer(QWidget):
-    # Сигнал: координаты изменились (cx, cy, cz)
     coords_changed = pyqtSignal(float, float, float)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.meg: Optional[MEG] = None
+        self.ft: Optional[FT] = None
         self.mri: Optional[MRI] = None
-        self.meg_sensors = None
-        self.sensors_obj: Optional[Sensors] = None  # Сохраняем объект для проекций
+        self.ft_sensors = None
+        self.sensors_obj: Optional[Sensors] = None
 
         self.log_max: Optional[float] = None
         self.log_min: Optional[float] = None
 
         self.ix = self.iy = self.iz = 0
         self.first_render = True
-
-        # Флаг для отслеживания перетаскивания в 2D-окнах
         self._is_2d_drag = False
+        self.brightness_pct: float = 95.0  # % — верхняя граница clim (90–100)
 
         self._build_ui()
 
@@ -128,102 +259,68 @@ class Viewer(QWidget):
         self.plotter = QtInteractor(self, shape=(2, 2), border=False)
         self.plotter.set_background("#121212")
 
-        # Одиночный левый клик — навигация по 2D-срезам
         self.plotter.enable_point_picking(
             callback=self._on_click_2d,
             show_message=False,
             show_point=False,
             left_clicking=True,
         )
-
-        # Двойной клик и блокировку перетаскивания перехватываем через eventFilter
         self.plotter.interactor.installEventFilter(self)
-
         layout.addWidget(self.plotter.interactor)
-
-    # ── eventFilter: защита 2D-окон от вращения и двойной клик ───────────────
 
     def eventFilter(self, obj, event: QEvent) -> bool:
         if obj is self.plotter.interactor:
             etype = event.type()
-
-            # 1. Блокировка 3D-вращения для 2D-видов
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 x = event.position().x()
                 y = event.position().y()
                 w = self.plotter.interactor.width()
                 h = self.plotter.interactor.height()
-                # 3D окно у нас (1,1) — правый нижний квадрант.
-                # Если клик НЕ в нём — значит мы в 2D-окне.
                 if not (x > w / 2 and y > h / 2):
                     self._is_2d_drag = True
-
             elif etype == QEvent.Type.MouseMove:
                 if self._is_2d_drag and (event.buttons() & Qt.MouseButton.LeftButton):
-                    # Разрешаем панорамирование (стандартное поведение PyVista: Shift + LeftClick)
                     if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                         return False
-                    # В противном случае блокируем вращение камеры
                     return True
-
             elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                 self._is_2d_drag = False
-
-            # 2. Обработка двойного клика в 3D (как было)
             if (etype == QEvent.Type.MouseButtonDblClick
-                    and event.button() == Qt.MouseButton.LeftButton):   # type: ignore[attr-defined]
+                    and event.button() == Qt.MouseButton.LeftButton):
                 self._pick_3d_at(event.position().x(), event.position().y())
-                return True   # событие обработано, вращение не запускаем
-
+                return True
         return super().eventFilter(obj, event)
 
     def _pick_3d_at(self, win_x: float, win_y: float):
-        """Определяет, попал ли двойной клик в квадрант (1,1), и выполняет пикинг."""
-        if self.meg is None:
+        if self.ft is None:
             return
-
-        # Размеры окна рендера
         w = self.plotter.interactor.width()
         h = self.plotter.interactor.height()
-        half_w = w / 2
-        half_h = h / 2
-
-        # Квадрант (1,1) — правый нижний
-        if win_x < half_w or win_y < half_h:
-            return  # клик не в 3D-квадранте
-
-        # Переводим в координаты VTK (origin = bottom-left)
+        if win_x < w / 2 or win_y < h / 2:
+            return
         vtk_x = int(win_x)
         vtk_y = int(h - win_y)
-
-        picker = self.plotter.renderer.GetRenderWindow().GetInteractor()
-        picker  # noqa — используем vtkCellPicker напрямую
-
         import vtk
         cell_picker = vtk.vtkCellPicker()
         cell_picker.SetTolerance(0.005)
-        cell_picker.Pick(vtk_x, vtk_y, 0, self.plotter.renderers[3])  # renderer subplot(1,1)
-
+        cell_picker.Pick(vtk_x, vtk_y, 0, self.plotter.renderers[3])
         pos = cell_picker.GetPickPosition()
         if pos == (0.0, 0.0, 0.0) and cell_picker.GetCellId() == -1:
-            return  # промах
-
+            return
         cx, cy, cz = pos
-        self.ix = int(np.argmin(np.abs(self.meg.meg_x - cx)))
-        self.iy = int(np.argmin(np.abs(self.meg.meg_y - cy)))
-        self.iz = int(np.argmin(np.abs(self.meg.meg_z - cz)))
+        self.ix = int(np.argmin(np.abs(self.ft.ft_x - cx)))
+        self.iy = int(np.argmin(np.abs(self.ft.ft_y - cy)))
+        self.iz = int(np.argmin(np.abs(self.ft.ft_z - cz)))
         self.update_view()
 
-    # ── Публичные методы ─────────────────────────────────────────────────────
-
-    def init_meg(self, meg: MEG, sensors: Optional[Sensors]):
-        self.meg = meg
+    def init_ft(self, ft: FT, sensors: Optional[Sensors]):
+        self.ft = ft
         self.sensors_obj = sensors
         if sensors:
-            self.meg_sensors = sensors.sensors_mesh
-        self.ix = len(meg.meg_x) // 2
-        self.iy = len(meg.meg_y) // 2
-        self.iz = len(meg.meg_z) // 2
+            self.ft_sensors = sensors.sensors_mesh
+        self.ix = len(ft.ft_x) // 2
+        self.iy = len(ft.ft_y) // 2
+        self.iz = len(ft.ft_z) // 2
         self.first_render = True
         self.log_max = self.log_min = None
         self.update_view()
@@ -232,64 +329,54 @@ class Viewer(QWidget):
         self.mri = mri
         self.update_view()
 
-    def update_meg_filter(self):
+    def update_ft_filter(self):
         self.log_max = self.log_min = None
         self.update_view()
 
     def reset_all(self):
-        self.meg = self.mri = self.meg_sensors = self.sensors_obj = None
+        self.ft = self.mri = self.ft_sensors = self.sensors_obj = None
         self.log_max = self.log_min = None
         self.plotter.clear()
         gc.collect()
 
-    # ── Колбэки ─────────────────────────────────────────────────────────────
-
     def _on_click_2d(self, point):
-        if point is None or len(point) != 3 or self.meg is None:
+        if point is None or len(point) != 3 or self.ft is None:
             return
         cx, cy, cz = point
-        self.ix = int(np.argmin(np.abs(self.meg.meg_x - cx)))
-        self.iy = int(np.argmin(np.abs(self.meg.meg_y - cy)))
-        self.iz = int(np.argmin(np.abs(self.meg.meg_z - cz)))
+        self.ix = int(np.argmin(np.abs(self.ft.ft_x - cx)))
+        self.iy = int(np.argmin(np.abs(self.ft.ft_y - cy)))
+        self.iz = int(np.argmin(np.abs(self.ft.ft_z - cz)))
         self.update_view()
 
-    # ── Рендер ───────────────────────────────────────────────────────────────
-
     def update_view(self):
-        if self.meg is None or self.meg.meg_x is None:
+        if self.ft is None or self.ft.ft_x is None:
             return
-
-        cx = self.meg.meg_x[self.ix]
-        cy = self.meg.meg_y[self.iy]
-        cz = self.meg.meg_z[self.iz]
-
+        cx = self.ft.ft_x[self.ix]
+        cy = self.ft.ft_y[self.iy]
+        cz = self.ft.ft_z[self.iz]
         if self.log_max is None:
-            pows = self.meg.meg_grid.point_data["Power"]
+            pows = self.ft.ft_grid.point_data["Power"]
             valid = pows[pows > 0]
             if len(valid) > 0:
                 log_all = np.log10(valid + 1e-15)
                 self.log_min = float(log_all.min())
-                self.log_max = float(log_all.max())
+                # brightness_pct обрезает верхний хвост — чем меньше %, тем ярче
+                self.log_max = float(np.percentile(log_all, self.brightness_pct))
             else:
                 self.log_min, self.log_max = 0.0, 1.0
-
         self._draw_sagittal(cx, cy, cz)
         self._draw_coronal(cx, cy, cz)
         self._draw_axial(cx, cy, cz)
         self._draw_3d(cx, cy, cz)
-
         self.first_render = False
         self.plotter.render()
-
-        # Уведомляем MainWindow об изменении координат
         self.coords_changed.emit(cx, cy, cz)
 
-    def _meg_slice_mesh(self, grid, scalars_name: str):
+    def _ft_slice_mesh(self, grid, scalars_name: str):
         return grid.threshold(self.log_min, scalars=scalars_name)
 
     def _draw_sagittal(self, cx, cy, cz):
         self.plotter.subplot(0, 0)
-
         if self.mri is not None:
             mri_iy = int(np.argmin(np.abs(self.mri.y_vals - cy)))
             mri_cy = self.mri.y_vals[mri_iy]
@@ -299,38 +386,32 @@ class Viewer(QWidget):
                                   show_scalar_bar=False, pickable=True)
         else:
             self.plotter.remove_actor("sag_mri")
-
-        nx, ny, nz = len(self.meg.meg_x), len(self.meg.meg_y), len(self.meg.meg_z)
-        raw_power = self.meg.meg_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
+        nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
+        raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[:, self.iy, :]
-        sag_meg = pv.RectilinearGrid(self.meg.meg_x, np.array([cy]), self.meg.meg_z)
+        sag_meg = pv.RectilinearGrid(self.ft.ft_x, np.array([cy]), self.ft.ft_z)
         sag_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._meg_slice_mesh(sag_meg, "LogPower")
+        threshed = self._ft_slice_mesh(sag_meg, "LogPower")
         if threshed.n_points > 0:
             self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
                                   clim=[self.log_min, self.log_max], name="sag_meg",
                                   show_scalar_bar=False, pickable=True, opacity=0.8)
         else:
             self.plotter.remove_actor("sag_meg")
-
         cross_y = cy + 1.0
-        x_min, x_max = self.meg.meg_x[0], self.meg.meg_x[-1]
-        z_min, z_max = self.meg.meg_z[0], self.meg.meg_z[-1]
+        x_min, x_max = self.ft.ft_x[0], self.ft.ft_x[-1]
+        z_min, z_max = self.ft.ft_z[0], self.ft.ft_z[-1]
         self.plotter.add_mesh(pv.Line((cx, cross_y, z_min), (cx, cross_y, z_max)),
                               color="cyan", name="sag_v", line_width=2)
         self.plotter.add_mesh(pv.Line((x_min, cross_y, cz), (x_max, cross_y, cz)),
                               color="cyan", name="sag_h", line_width=2)
         self.plotter.add_text(f"Y: {cy:.1f} mm", name="sag_coord",
                               color="#888888", font_size=7, position="upper_left")
-
-        # Отрисовка проекции датчиков (неактивные для кликов)
         if self.sensors_obj is not None:
             sag_sensors = self.sensors_obj.project_to_plane(axis='y', coord=cy)
             if sag_sensors is not None:
                 self.plotter.add_mesh(sag_sensors, color="cyan", name="sensors_2d_sag",
-                                      render_points_as_spheres=True, point_size=5,
-                                      pickable=False)
-
+                                      render_points_as_spheres=True, point_size=5, pickable=False)
         if self.first_render:
             self.plotter.camera.position = (cx, cy + 500, cz)
             self.plotter.camera.focal_point = (cx, cy, cz)
@@ -340,7 +421,6 @@ class Viewer(QWidget):
 
     def _draw_coronal(self, cx, cy, cz):
         self.plotter.subplot(0, 1)
-
         if self.mri is not None:
             mri_ix = int(np.argmin(np.abs(self.mri.x_vals - cx)))
             mri_cx = self.mri.x_vals[mri_ix]
@@ -350,38 +430,32 @@ class Viewer(QWidget):
                                   show_scalar_bar=False, pickable=True)
         else:
             self.plotter.remove_actor("cor_mri")
-
-        nx, ny, nz = len(self.meg.meg_x), len(self.meg.meg_y), len(self.meg.meg_z)
-        raw_power = self.meg.meg_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
+        nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
+        raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[self.ix, :, :]
-        cor_meg = pv.RectilinearGrid(np.array([cx]), self.meg.meg_y, self.meg.meg_z)
+        cor_meg = pv.RectilinearGrid(np.array([cx]), self.ft.ft_y, self.ft.ft_z)
         cor_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._meg_slice_mesh(cor_meg, "LogPower")
+        threshed = self._ft_slice_mesh(cor_meg, "LogPower")
         if threshed.n_points > 0:
             self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
                                   clim=[self.log_min, self.log_max], name="cor_meg",
                                   show_scalar_bar=False, pickable=True, opacity=0.8)
         else:
             self.plotter.remove_actor("cor_meg")
-
         cross_x = cx - 1.0
-        y_min, y_max = self.meg.meg_y[0], self.meg.meg_y[-1]
-        z_min, z_max = self.meg.meg_z[0], self.meg.meg_z[-1]
+        y_min, y_max = self.ft.ft_y[0], self.ft.ft_y[-1]
+        z_min, z_max = self.ft.ft_z[0], self.ft.ft_z[-1]
         self.plotter.add_mesh(pv.Line((cross_x, cy, z_min), (cross_x, cy, z_max)),
                               color="cyan", name="cor_v", line_width=2)
         self.plotter.add_mesh(pv.Line((cross_x, y_min, cz), (cross_x, y_max, cz)),
                               color="cyan", name="cor_h", line_width=2)
         self.plotter.add_text(f"X: {cx:.1f} mm", name="cor_coord",
                               color="#888888", font_size=7, position="upper_left")
-
-        # Отрисовка проекции датчиков (неактивные для кликов)
         if self.sensors_obj is not None:
             cor_sensors = self.sensors_obj.project_to_plane(axis='x', coord=cx)
             if cor_sensors is not None:
                 self.plotter.add_mesh(cor_sensors, color="cyan", name="sensors_2d_cor",
-                                      render_points_as_spheres=True, point_size=5,
-                                      pickable=False)
-
+                                      render_points_as_spheres=True, point_size=5, pickable=False)
         if self.first_render:
             self.plotter.camera.position = (cx - 500, cy, cz)
             self.plotter.camera.focal_point = (cx, cy, cz)
@@ -391,7 +465,6 @@ class Viewer(QWidget):
 
     def _draw_axial(self, cx, cy, cz):
         self.plotter.subplot(1, 0)
-
         if self.mri is not None:
             mri_iz = int(np.argmin(np.abs(self.mri.z_vals - cz)))
             mri_cz = self.mri.z_vals[mri_iz]
@@ -401,38 +474,32 @@ class Viewer(QWidget):
                                   show_scalar_bar=False, pickable=True)
         else:
             self.plotter.remove_actor("axi_mri")
-
-        nx, ny, nz = len(self.meg.meg_x), len(self.meg.meg_y), len(self.meg.meg_z)
-        raw_power = self.meg.meg_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
+        nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
+        raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[:, :, self.iz]
-        axi_meg = pv.RectilinearGrid(self.meg.meg_x, self.meg.meg_y, np.array([cz]))
+        axi_meg = pv.RectilinearGrid(self.ft.ft_x, self.ft.ft_y, np.array([cz]))
         axi_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._meg_slice_mesh(axi_meg, "LogPower")
+        threshed = self._ft_slice_mesh(axi_meg, "LogPower")
         if threshed.n_points > 0:
             self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
                                   clim=[self.log_min, self.log_max], name="axi_meg",
                                   show_scalar_bar=False, pickable=True, opacity=0.8)
         else:
             self.plotter.remove_actor("axi_meg")
-
         cross_z = cz + 1.0
-        x_min, x_max = self.meg.meg_x[0], self.meg.meg_x[-1]
-        y_min, y_max = self.meg.meg_y[0], self.meg.meg_y[-1]
+        x_min, x_max = self.ft.ft_x[0], self.ft.ft_x[-1]
+        y_min, y_max = self.ft.ft_y[0], self.ft.ft_y[-1]
         self.plotter.add_mesh(pv.Line((cx, y_min, cross_z), (cx, y_max, cross_z)),
                               color="cyan", name="axi_v", line_width=2)
         self.plotter.add_mesh(pv.Line((x_min, cy, cross_z), (x_max, cy, cross_z)),
                               color="cyan", name="axi_h", line_width=2)
         self.plotter.add_text(f"Z: {cz:.1f} mm", name="axi_coord",
                               color="#888888", font_size=7, position="upper_left")
-
-        # Отрисовка проекции датчиков (неактивные для кликов)
         if self.sensors_obj is not None:
             axi_sensors = self.sensors_obj.project_to_plane(axis='z', coord=cz)
             if axi_sensors is not None:
                 self.plotter.add_mesh(axi_sensors, color="cyan", name="sensors_2d_axi",
-                                      render_points_as_spheres=True, point_size=5,
-                                      pickable=False)
-
+                                      render_points_as_spheres=True, point_size=5, pickable=False)
         if self.first_render:
             self.plotter.view_xy()
             self.plotter.camera.up = (1, 0, 0)
@@ -441,37 +508,30 @@ class Viewer(QWidget):
 
     def _draw_3d(self, cx, cy, cz):
         self.plotter.subplot(1, 1)
-
-        x_min, x_max = self.meg.meg_x[0], self.meg.meg_x[-1]
-        y_min, y_max = self.meg.meg_y[0], self.meg.meg_y[-1]
-        z_min, z_max = self.meg.meg_z[0], self.meg.meg_z[-1]
-
+        x_min, x_max = self.ft.ft_x[0], self.ft.ft_x[-1]
+        y_min, y_max = self.ft.ft_y[0], self.ft.ft_y[-1]
+        z_min, z_max = self.ft.ft_z[0], self.ft.ft_z[-1]
         for name, p0, p1 in [
             ("3d_line_x", (x_min, cy, cz), (x_max, cy, cz)),
             ("3d_line_y", (cx, y_min, cz), (cx, y_max, cz)),
             ("3d_line_z", (cx, cy, z_min), (cx, cy, z_max)),
         ]:
             self.plotter.add_mesh(pv.Line(p0, p1), color="cyan", name=name)
-
-        if self.meg.voxels_mesh is not None:
-            pows = self.meg.voxels_mesh.point_data["Power"]
-            self.meg.voxels_mesh.point_data["LogPower"] = np.log10(pows + 1e-15)
+        if self.ft.voxels_mesh is not None:
+            pows = self.ft.voxels_mesh.point_data["Power"]
+            self.ft.voxels_mesh.point_data["LogPower"] = np.log10(pows + 1e-15)
             self.plotter.add_mesh(
-                self.meg.voxels_mesh, scalars="LogPower", cmap="hot",
+                self.ft.voxels_mesh, scalars="LogPower", cmap="hot",
                 clim=[self.log_min, self.log_max], opacity=0.8,
-                name="meg_3d", show_scalar_bar=False,
+                name="ft_3d", show_scalar_bar=False,
             )
         else:
-            self.plotter.remove_actor("meg_3d")
-
-        if self.meg_sensors is not None:
-            self.plotter.add_mesh(self.meg_sensors, color="cyan", name="sensors_3d",
+            self.plotter.remove_actor("ft_3d")
+        if self.ft_sensors is not None:
+            self.plotter.add_mesh(self.ft_sensors, color="cyan", name="sensors_3d",
                                   render_points_as_spheres=True, point_size=8, opacity=0.8)
-
-        # Подсказка двойного клика — мелко, ненавязчиво
         self.plotter.add_text("2×click — выбрать точку", name="3d_hint",
                               color="#555555", font_size=7, position="upper_left")
-
         if self.first_render:
             self.plotter.view_isometric()
         self.plotter.reset_camera_clipping_range()
@@ -481,7 +541,7 @@ class Viewer(QWidget):
             self.plotter.close()
         except Exception:
             pass
-        self.meg = self.mri = self.meg_sensors = self.sensors_obj = None
+        self.ft = self.mri = self.ft_sensors = self.sensors_obj = None
         gc.collect()
 
 
@@ -498,13 +558,18 @@ class MainWindow(QMainWindow):
     TEXT          = "#e0e0e0"
     MUTED         = "#888888"
 
+    # Индексы страниц QStackedWidget
+    PAGE_FT       = 0
+    PAGE_RAW      = 1
+    PAGE_SPECTRUM = 2
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MEG & MRI Joint Viewer")
+        self.setWindowTitle("ФТ & МРТ Joint Viewer")
         self.resize(1280, 800)
 
         self.mri = MRI()
-        self.meg = MEG()
+        self.ft = FT()
         self.sensors = Sensors()
 
         self._mask_path: Optional[str] = None
@@ -531,7 +596,7 @@ class MainWindow(QMainWindow):
         side_layout.setContentsMargins(16, 24, 16, 24)
         side_layout.setSpacing(12)
 
-        title = QLabel("MEG Viewer\n+ MRI Overlay")
+        title = QLabel("ФТ Viewer\n+ МРТ Overlay")
         title.setObjectName("app_title")
         title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         side_layout.addWidget(title)
@@ -539,11 +604,63 @@ class MainWindow(QMainWindow):
         div = QFrame(); div.setFrameShape(QFrame.Shape.HLine); div.setObjectName("divider")
         side_layout.addWidget(div)
 
+        # ── Переключатель режима просмотра ──────────────────────────────
+        mode_grp = QGroupBox("Режим просмотра")
+        mode_layout = QVBoxLayout(mode_grp)
+        mode_layout.setContentsMargins(8, 8, 8, 8)
+
+        self._view_menu = QMenu(self)
+        self._view_menu.setStyleSheet("""
+            QMenu {
+                background: #2a2a2a; color: #e0e0e0;
+                border: 1px solid #444; border-radius: 6px;
+                padding: 4px 0px;
+            }
+            QMenu::item { padding: 8px 20px; font-size: 13px; }
+            QMenu::item:selected { background: #2196F3; color: #fff; border-radius: 4px; }
+            QMenu::item:checked { color: #4fc3f7; font-weight: bold; }
+        """)
+
+        self._pages = [
+            (self.PAGE_FT,       " ФТ / МРТ"),
+            (self.PAGE_RAW,      "  Сырые МЭГ"),
+            (self.PAGE_SPECTRUM, "  Анализ спектров"),
+        ]
+        self._mode_actions = []
+        for page_id, label in self._pages:
+            act = self._view_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(page_id)
+            act.triggered.connect(lambda checked, pid=page_id: self._switch_view(pid))
+            self._mode_actions.append(act)
+        self._mode_actions[0].setChecked(True)
+
+        self.btn_view_mode = QToolButton()
+        self.btn_view_mode.setText("🧠  ФТ / МРТ  ▾")
+        self.btn_view_mode.setMenu(self._view_menu)
+        self.btn_view_mode.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_view_mode.setFixedHeight(36)
+        self.btn_view_mode.setMinimumWidth(220)
+        self.btn_view_mode.setStyleSheet("""
+            QToolButton {
+                background: #2196F3; color: #fff;
+                border: none; border-radius: 6px;
+                font-size: 13px; font-weight: 500;
+                padding: 0 12px;
+                text-align: left;
+            }
+            QToolButton:hover { background: #1976D2; }
+            QToolButton::menu-indicator { image: none; }
+        """)
+
+        mode_layout.addWidget(self.btn_view_mode)
+        side_layout.addWidget(mode_grp)
+
         # ── Загрузка данных ─────────────────────────────────────────────
         grp = QGroupBox("Загрузка данных")
         grp_layout = QVBoxLayout(grp); grp_layout.setSpacing(8)
 
-        self.btn_meg = self._make_btn("1.  Загрузить ФТ + датчики", self.ACCENT_BLUE, self._load_meg)
+        self.btn_meg = self._make_btn("1.  Загрузить ФТ + датчики", self.ACCENT_BLUE, self._load_ft)
         self.btn_mri = self._make_btn("2.  Загрузить МРТ (фон)", self.ACCENT_GREEN, self._load_mri)
         self.btn_mri.setEnabled(False)
         self.lbl_meg = self._make_status_label("ФТ не загружена")
@@ -561,31 +678,23 @@ class MainWindow(QMainWindow):
         mask_layout.addWidget(self.btn_mask); mask_layout.addWidget(self.lbl_mask)
         side_layout.addWidget(mask_grp)
 
-        # ── Активные виды — название + текущая координата ───────────────
+        # ── Активные виды ───────────────────────────────────────────────
         views_grp = QGroupBox("Активные виды")
         views_layout = QVBoxLayout(views_grp); views_layout.setSpacing(6)
-
-        # Структура строки: [координата (моно, серый)] [название (голубой)]
         self._view_coord_labels: dict[str, QLabel] = {}
         for key, name in [("sag", "Сагиттальный"), ("cor", "Корональный"), ("axi", "Аксиальный")]:
             row = QHBoxLayout(); row.setSpacing(6)
-
             lbl_coord = QLabel("—")
             lbl_coord.setStyleSheet(
                 "font-size: 11px; color: #aaaaaa; font-family: monospace; min-width: 72px;"
             )
             lbl_coord.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-
             lbl_name = QLabel(name)
             lbl_name.setStyleSheet("font-size: 11px; color: #4fc3f7;")
             lbl_name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-
-            row.addWidget(lbl_coord)
-            row.addWidget(lbl_name)
-            row.addStretch()
+            row.addWidget(lbl_coord); row.addWidget(lbl_name); row.addStretch()
             views_layout.addLayout(row)
             self._view_coord_labels[key] = lbl_coord
-
         side_layout.addWidget(views_grp)
 
         # ── Фильтр частот ───────────────────────────────────────────────
@@ -606,6 +715,29 @@ class MainWindow(QMainWindow):
         filter_layout.addWidget(self.btn_apply_filter)
         side_layout.addWidget(filter_grp)
 
+        # ── Яркость среза источников ────────────────────────────────
+        bright_grp = QGroupBox("Яркость источников")
+        bright_layout = QVBoxLayout(bright_grp)
+        bright_layout.setSpacing(4)
+
+        bright_row = QHBoxLayout()
+        bright_row.addWidget(QLabel("Ярче"))
+        self.slider_brightness = QSlider(Qt.Orientation.Horizontal)
+        self.slider_brightness.setRange(90, 100)   # 90% = ярче, 100% = как есть
+        self.slider_brightness.setValue(95)
+        self.slider_brightness.setTickInterval(1)
+        self.slider_brightness.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider_brightness.valueChanged.connect(self._on_brightness_changed)
+        bright_row.addWidget(self.slider_brightness)
+        bright_row.addWidget(QLabel("Норма"))
+        bright_layout.addLayout(bright_row)
+
+        self.lbl_brightness = QLabel("Порог: 95%")
+        self.lbl_brightness.setStyleSheet("font-size:11px; color:#888; text-align:center;")
+        self.lbl_brightness.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        bright_layout.addWidget(self.lbl_brightness)
+        side_layout.addWidget(bright_grp)
+
         # ── Прогресс и Сброс ────────────────────────────────────────────
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -618,24 +750,42 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(self.btn_reset)
 
         side_layout.addStretch()
-
         root_layout.addWidget(sidebar)
 
+        # ════════════════════════════════════════════════════════════════
+        # Центральная область: стек страниц
+        # ════════════════════════════════════════════════════════════════
+        self.stack = QStackedWidget()
+
         self.viewer = Viewer(self)
-        # Подключаем сигнал обновления координат
         self.viewer.coords_changed.connect(self._on_coords_changed)
-        root_layout.addWidget(self.viewer)
+
+        self.raw_viewer      = RawSignalViewer(self)
+        self.spectrum_viewer = SpectrumViewer(self)
+
+        self.stack.addWidget(self.viewer)           # PAGE_FT       = 0
+        self.stack.addWidget(self.raw_viewer)       # PAGE_RAW      = 1
+        self.stack.addWidget(self.spectrum_viewer)  # PAGE_SPECTRUM = 2
+        self.stack.setCurrentIndex(self.PAGE_FT)
+
+        root_layout.addWidget(self.stack)
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Готово. Загрузите файл Функциональной томограммы.")
 
-    @pyqtSlot(float, float, float)
-    def _on_coords_changed(self, cx: float, cy: float, cz: float):
-        """Обновляет координаты в блоке 'Активные виды'."""
-        self._view_coord_labels["sag"].setText(f"Y: {cy:.1f} мм")
-        self._view_coord_labels["cor"].setText(f"X: {cx:.1f} мм")
-        self._view_coord_labels["axi"].setText(f"Z: {cz:.1f} мм")
+    # ── Переключение страниц ─────────────────────────────────────────────────
+
+    def _switch_view(self, page: int):
+        self.stack.setCurrentIndex(page)
+        # Обновляем галочку и текст кнопки
+        for act in self._mode_actions:
+            act.setChecked(act.data() == page)
+        label = next(lbl for pid, lbl in self._pages if pid == page)
+        self.btn_view_mode.setText(f"{label}  ▾")
+        self.status_bar.showMessage(f"Режим: {label.strip()}")
+
+    # ── Вспомогательные фабрики виджетов ────────────────────────────────────
 
     @staticmethod
     def _make_btn(text: str, color: str, slot) -> QPushButton:
@@ -682,31 +832,37 @@ class MainWindow(QMainWindow):
 
     # ── Слоты ────────────────────────────────────────────────────────────────
 
+    @pyqtSlot(float, float, float)
+    def _on_coords_changed(self, cx: float, cy: float, cz: float):
+        self._view_coord_labels["sag"].setText(f"Y: {cy:.1f} мм")
+        self._view_coord_labels["cor"].setText(f"X: {cx:.1f} мм")
+        self._view_coord_labels["axi"].setText(f"Z: {cz:.1f} мм")
+
     @pyqtSlot()
-    def _load_meg(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Файл MEG / ФТ", "", "MATLAB Files (*.mat)")
+    def _load_ft(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Файл ФТ", "", "MATLAB Files (*.mat)")
         if not path: return
         self._set_busy(True)
-        self.status_bar.showMessage("Загрузка MEG…")
-        self._worker = MegLoader(self.meg, self.sensors, path)
+        self.status_bar.showMessage("Загрузка ФТ…")
+        self._worker = FTLoader(self.ft, self.sensors, path)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self.status_bar.showMessage)
-        self._worker.finished.connect(self._on_meg_loaded)
+        self._worker.finished.connect(self._on_ft_loaded)
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.start()
 
     @pyqtSlot(bool, str)
-    def _on_meg_loaded(self, ok: bool, msg: str):
+    def _on_ft_loaded(self, ok: bool, msg: str):
         self._set_busy(False)
         if not ok:
-            QMessageBox.critical(self, "Ошибка", msg or "Не удалось загрузить MEG!")
-            self.status_bar.showMessage("Ошибка загрузки MEG.")
+            QMessageBox.critical(self, "Ошибка", msg or "Не удалось загрузить ФТ!")
+            self.status_bar.showMessage("Ошибка загрузки ФТ.")
             return
-        worker: MegLoader = self._worker
-        self.viewer.init_meg(self.meg, self.sensors if worker.sensors_ok else None)
+        worker: FTLoader = self._worker
+        self.viewer.init_ft(self.ft, self.sensors if worker.sensors_ok else None)
         self.btn_meg.setText("✓  ФТ загружена")
         self.lbl_meg.setText(f"Датчики: {'✓' if worker.sensors_ok else '–'}")
         self.btn_mri.setEnabled(True)
@@ -763,7 +919,7 @@ class MainWindow(QMainWindow):
             return
         self._set_busy(True)
         self.status_bar.showMessage("Применение фильтра...")
-        self._worker = MegFilterWorker(self.meg, fmin, fmax)
+        self._worker = FTFilterWorker(self.ft, fmin, fmax)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -780,8 +936,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", msg or "Ошибка фильтрации!")
             self.status_bar.showMessage("Ошибка применения фильтра.")
             return
-        self.viewer.update_meg_filter()
-        if self.meg.v_max == 0:
+        self.viewer.update_ft_filter()
+        if self.ft.v_max == 0:
             self.status_bar.showMessage(
                 f"Фильтр применён. В диапазоне {self.spin_fmin.value()}-{self.spin_fmax.value()} Гц нет данных."
             )
@@ -791,9 +947,8 @@ class MainWindow(QMainWindow):
     @pyqtSlot()
     def _reset_all(self):
         self.viewer.reset_all()
-        self.mri = MRI(); self.meg = MEG(); self.sensors = Sensors()
+        self.mri = MRI(); self.ft = FT(); self.sensors = Sensors()
         self._mask_path = None
-
         self.btn_meg.setText("1.  Загрузить ФТ + датчики")
         self.btn_mri.setText("2.  Загрузить МРТ (фон)")
         self.btn_mask.setText("Загрузить маску…")
@@ -803,19 +958,25 @@ class MainWindow(QMainWindow):
         self.lbl_mask.setStyleSheet("font-size:11px; color:#888; padding-left:4px;")
         for lbl in self._view_coord_labels.values():
             lbl.setText("—")
-
         self.btn_mri.setEnabled(False)
         self.btn_apply_filter.setEnabled(False)
         self.btn_reset.setEnabled(False)
         self.status_bar.showMessage("Сцена очищена.")
 
+    @pyqtSlot(int)
+    def _on_brightness_changed(self, value: int):
+        self.lbl_brightness.setText(f"Порог: {value}%")
+        self.viewer.brightness_pct = float(value)
+        self.viewer.log_max = None  # сбрасываем кэш — пересчитается в update_view
+        self.viewer.update_view()
+
     def _set_busy(self, busy: bool):
-        has_meg = self.meg.meg_x is not None
+        has_ft = self.ft.ft_x is not None
         self.progress_bar.setVisible(busy)
         self.btn_meg.setEnabled(not busy)
-        self.btn_mri.setEnabled(not busy and has_meg)
-        self.btn_reset.setEnabled(not busy and has_meg)
-        self.btn_apply_filter.setEnabled(not busy and has_meg)
+        self.btn_mri.setEnabled(not busy and has_ft)
+        self.btn_reset.setEnabled(not busy and has_ft)
+        self.btn_apply_filter.setEnabled(not busy and has_ft)
         self.spin_fmin.setEnabled(not busy)
         self.spin_fmax.setEnabled(not busy)
 

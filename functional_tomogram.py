@@ -4,13 +4,13 @@ import pyvista as pv
 import scipy.ndimage as ndimage
 
 
-class MEG:
+class FT:
     def __init__(self):
         self.voxels_mesh = None
-        self.meg_grid = None
+        self.ft_grid = None
         self.threshold = 0  # Всегда 0
         self.v_max = 0
-        self.meg_x = self.meg_y = self.meg_z = None
+        self.ft_x = self.ft_y = self.ft_z = None
 
         # Переменная для хранения сырых данных из HDF5
         self.ft_cells = None
@@ -33,13 +33,13 @@ class MEG:
                 filtered = ft_cells[mask_freq]
 
                 if len(filtered) == 0:
-                    print("[MEG] Нет данных выше 1 Гц")
+                    print("[ФТ] Нет данных выше 1 Гц")
                     return False
 
                 flat_indices = filtered[:, 2].astype(int) - 1
                 powers = filtered[:, 4]
 
-            self.meg_x, self.meg_y, self.meg_z = grid_x, grid_y, grid_z
+            self.ft_x, self.ft_y, self.ft_z = grid_x, grid_y, grid_z
             shape = (len(grid_x), len(grid_y), len(grid_z))
             n_total = shape[0] * shape[1] * shape[2]
 
@@ -57,8 +57,8 @@ class MEG:
             self.threshold = 0  # ПОРОГ УБРАН
 
             # Сетка для 2D срезов
-            self.meg_grid = pv.RectilinearGrid(grid_x, grid_y, grid_z)
-            self.meg_grid.point_data["Power"] = powers_summed
+            self.ft_grid = pv.RectilinearGrid(grid_x, grid_y, grid_z)
+            self.ft_grid.point_data["Power"] = powers_summed
 
             # 3D Облако (отображаем ВСЕ активные воксели)
             if len(unique_idx) > 0:
@@ -76,19 +76,19 @@ class MEG:
                     scale=False, orient=False
                 )
 
-            print(f"[MEG] Загружено источников: {len(filtered)}")
-            print(f"[MEG] Отображается вокселей: {len(unique_idx)} (порог 0)")
+            print(f"[ФТ] Загружено источников: {len(filtered)}")
+            print(f"[ФТ] Отображается вокселей: {len(unique_idx)} (порог 0)")
             return True
         except Exception as e:
             print(f"Ошибка МЭГ: {e}")
             return False
 
     def interpolate_to_mri(self, mri_shape):
-        meg_nx = len(self.meg_x)
-        meg_ny = len(self.meg_y)
-        meg_nz = len(self.meg_z)
+        meg_nx = len(self.ft_x)
+        meg_ny = len(self.ft_y)
+        meg_nz = len(self.ft_z)
 
-        raw_power = self.meg_grid.point_data["Power"].reshape(
+        raw_power = self.ft_grid.point_data["Power"].reshape(
             (meg_nx, meg_ny, meg_nz), order="F"
         )
         return raw_power
@@ -172,15 +172,15 @@ class MEG:
         # 1. Получаем отфильтрованные данные
         filtered = self.frequency_filter(numin=fmin, numax=fmax)
 
-        shape = (len(self.meg_x), len(self.meg_y), len(self.meg_z))
+        shape = (len(self.ft_x), len(self.ft_y), len(self.ft_z))
         n_total = shape[0] * shape[1] * shape[2]
 
         # Если после фильтрации не осталось данных
         if len(filtered) == 0:
-            self.meg_grid.point_data["Power"] = np.zeros(n_total)
+            self.ft_grid.point_data["Power"] = np.zeros(n_total)
             self.voxels_mesh = None
             self.v_max = 0.0
-            print(f"[MEG] В диапазоне {fmin}-{fmax} Гц нет данных.")
+            print(f"[ФТ] В диапазоне {fmin}-{fmax} Гц нет данных.")
             return
 
         # 2. Извлекаем индексы и мощности
@@ -195,7 +195,7 @@ class MEG:
         powers_summed = np.bincount(flat_indices, weights=powers, minlength=n_total)
 
         # 5. Обновляем 2D-сетку (для МРТ-срезов)
-        self.meg_grid.point_data["Power"] = powers_summed
+        self.ft_grid.point_data["Power"] = powers_summed
 
         # 6. Обновляем 3D-облако
         unique_idx = np.where(powers_summed > 0)[0]
@@ -204,14 +204,14 @@ class MEG:
 
         if len(unique_idx) > 0:
             ix, iy, iz = np.unravel_index(unique_idx, shape, order='F')
-            points = np.c_[self.meg_x[ix], self.meg_y[iy], self.meg_z[iz]]
+            points = np.c_[self.ft_x[ix], self.ft_y[iy], self.ft_z[iz]]
 
             cloud = pv.PolyData(points)
             cloud["Power"] = active_powers
 
-            dx = abs(np.median(np.diff(self.meg_x))) if len(self.meg_x) > 1 else 5.0
-            dy = abs(np.median(np.diff(self.meg_y))) if len(self.meg_y) > 1 else 5.0
-            dz = abs(np.median(np.diff(self.meg_z))) if len(self.meg_z) > 1 else 5.0
+            dx = abs(np.median(np.diff(self.ft_x))) if len(self.ft_x) > 1 else 5.0
+            dy = abs(np.median(np.diff(self.ft_y))) if len(self.ft_y) > 1 else 5.0
+            dz = abs(np.median(np.diff(self.ft_z))) if len(self.ft_z) > 1 else 5.0
 
             self.voxels_mesh = cloud.glyph(
                 geom=pv.Cube(x_length=dx, y_length=dy, z_length=dz),
@@ -220,4 +220,4 @@ class MEG:
         else:
             self.voxels_mesh = None
 
-        print(f"[MEG] Сетка обновлена. Диапазон: {fmin}-{fmax} Гц. Оставшихся источников: {len(filtered)}")
+        print(f"[ФТ] Сетка обновлена. Диапазон: {fmin}-{fmax} Гц. Оставшихся источников: {len(filtered)}")
