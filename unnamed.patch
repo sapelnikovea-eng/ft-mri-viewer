@@ -1,0 +1,295 @@
+Index: Main.py
+IDEA additional info:
+Subsystem: com.intellij.openapi.diff.impl.patch.CharsetEP
+<+>UTF-8
+===================================================================
+diff --git a/Main.py b/Main.py
+--- a/Main.py
++++ b/Main.py	(date 1777230837636)
+@@ -275,54 +275,50 @@
+         ctrl_layout.addWidget(self._lbl_status)
+         ctrl_layout.addStretch()
+ 
+-        btn_style_toggle = (
+-            "QPushButton{background:#37474f;color:#fff;border:none;"
+-            "border-radius:5px;padding:0 12px;font-size:12px;}"
+-            "QPushButton:hover{background:#455a64;}"
+-        )
+-
+         # Кнопка изоповерхность вкл/выкл
+-        self._btn_iso = QPushButton("Поверхность")
++        self._btn_iso = QPushButton("🧠 Изоповерхность")
+         self._btn_iso.setCheckable(True)
+         self._btn_iso.setChecked(True)
+         self._btn_iso.setFixedHeight(30)
+         self._btn_iso.setStyleSheet(
+-            btn_style_toggle +
++            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+             "QPushButton:checked{background:#1976D2;}"
++            "QPushButton:hover{background:#455a64;}"
+         )
+         self._btn_iso.toggled.connect(self._on_toggle_iso)
+         ctrl_layout.addWidget(self._btn_iso)
+ 
+         # Кнопка срезы вкл/выкл
+-        self._btn_slices = QPushButton("Срезы")
++        self._btn_slices = QPushButton("🔲 Срезы")
+         self._btn_slices.setCheckable(True)
+-        self._btn_slices.setChecked(False)
++        self._btn_slices.setChecked(False)    # по умолчанию выключены
+         self._btn_slices.setFixedHeight(30)
+         self._btn_slices.setStyleSheet(
+-            btn_style_toggle +
++            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+             "QPushButton:checked{background:#2e7d32;}"
++            "QPushButton:hover{background:#455a64;}"
+         )
+         self._btn_slices.toggled.connect(self._on_toggle_slices)
+         ctrl_layout.addWidget(self._btn_slices)
+ 
+         # Кнопка источники ФТ вкл/выкл
+-        self._btn_sources = QPushButton("Источники ФТ")
++        self._btn_sources = QPushButton("✨ Источники ФТ")
+         self._btn_sources.setCheckable(True)
+         self._btn_sources.setChecked(True)
+         self._btn_sources.setFixedHeight(30)
+         self._btn_sources.setStyleSheet(
+-            btn_style_toggle +
++            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+             "QPushButton:checked{background:#7b1fa2;}"
++            "QPushButton:hover{background:#455a64;}"
+         )
+         self._btn_sources.toggled.connect(self._on_toggle_sources)
+         ctrl_layout.addWidget(self._btn_sources)
+ 
+         # Кнопка сброс камеры
+-        btn_reset_cam = QPushButton("Камера")
++        btn_reset_cam = QPushButton("⟳ Камера")
+         btn_reset_cam.setFixedHeight(30)
+         btn_reset_cam.setStyleSheet(
+-            "QPushButton{background:#4a4a4a;color:#ccc;border:none;"
+-            "border-radius:5px;padding:0 12px;font-size:12px;}"
++            "QPushButton{background:#4a4a4a;color:#ccc;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+             "QPushButton:hover{background:#5a5a5a;}"
+         )
+         btn_reset_cam.clicked.connect(self._reset_camera)
+@@ -330,19 +326,75 @@
+ 
+         root.addWidget(ctrl)
+ 
+-        # ── Основная область: только 3D-плоттер (правая панель убрана) ──
++        # ── Основная область: 3D-плоттер + правая панель срезов ─────────
+         body = QHBoxLayout()
+         body.setContentsMargins(0, 0, 0, 0)
+         body.setSpacing(0)
+ 
++        # 3D PyVista виджет
+         self._plotter = QtInteractor(self, border=False)
+         self._plotter.set_background("#0d0d0d")
+         body.addWidget(self._plotter.interactor, stretch=1)
+ 
+-        # Заглушка для совместимости: слайдеры срезов нужны в слотах
+-        self._sld_x = QSlider(); self._sld_x.setRange(0, 1); self._sld_x.setValue(0)
+-        self._sld_y = QSlider(); self._sld_y.setRange(0, 1); self._sld_y.setValue(0)
+-        self._sld_z = QSlider(); self._sld_z.setRange(0, 1); self._sld_z.setValue(0)
++        # Правая панель — слайдеры срезов
++        right = QWidget()
++        right.setFixedWidth(160)
++        right.setStyleSheet("background:#222;")
++        right_layout = QVBoxLayout(right)
++        right_layout.setContentsMargins(8, 12, 8, 12)
++        right_layout.setSpacing(14)
++
++        lbl_sliders = QLabel("Положение срезов")
++        lbl_sliders.setStyleSheet("color:#666;font-size:11px;")
++        lbl_sliders.setAlignment(Qt.AlignmentFlag.AlignHCenter)
++        right_layout.addWidget(lbl_sliders)
++
++        for axis, label, color in [("x", "Корональный\n(X)", "#ef5350"),
++                                    ("y", "Сагиттальный\n(Y)", "#42a5f5"),
++                                    ("z", "Аксиальный\n(Z)", "#66bb6a")]:
++            lbl = QLabel(label)
++            lbl.setStyleSheet(f"color:{color};font-size:11px;")
++            lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
++            right_layout.addWidget(lbl)
++
++            sld = QSlider(Qt.Orientation.Vertical)
++            sld.setRange(0, 100)
++            sld.setValue(50)
++            sld.setFixedHeight(120)
++            sld.setStyleSheet(f"""
++                QSlider::groove:vertical {{
++                    background:#333; width:6px; border-radius:3px;
++                }}
++                QSlider::handle:vertical {{
++                    background:{color}; height:14px; width:14px;
++                    margin:-4px -4px; border-radius:7px;
++                }}
++                QSlider::sub-page:vertical {{ background:{color}88; border-radius:3px; }}
++            """)
++            sld.valueChanged.connect(lambda v, a=axis: self._on_slice_changed(a, v))
++            right_layout.addWidget(sld, alignment=Qt.AlignmentFlag.AlignHCenter)
++            setattr(self, f"_sld_{axis}", sld)
++
++        # Порог изоповерхности
++        right_layout.addSpacing(8)
++        lbl_iso = QLabel("Порог\nизоповерхности")
++        lbl_iso.setStyleSheet("color:#aaa;font-size:11px;")
++        lbl_iso.setAlignment(Qt.AlignmentFlag.AlignHCenter)
++        right_layout.addWidget(lbl_iso)
++
++        self._sld_iso_thresh = QSlider(Qt.Orientation.Horizontal)
++        self._sld_iso_thresh.setRange(50, 99)  # 50–99% перцентиль — зона ткани
++        self._sld_iso_thresh.setValue(85)       # 85% — хороший старт для кожи
++        self._sld_iso_thresh.setStyleSheet("""
++            QSlider::groove:horizontal{background:#333;height:6px;border-radius:3px;}
++            QSlider::handle:horizontal{background:#fff;width:14px;height:14px;margin:-4px 0;border-radius:7px;}
++            QSlider::sub-page:horizontal{background:#aaa;border-radius:3px;}
++        """)
++        self._sld_iso_thresh.valueChanged.connect(self._on_iso_thresh_changed)
++        right_layout.addWidget(self._sld_iso_thresh)
++
++        right_layout.addStretch()
++        body.addWidget(right)
+ 
+         body_widget = QWidget()
+         body_widget.setLayout(body)
+@@ -350,21 +402,16 @@
+ 
+         # ── Placeholder при отсутствии данных ────────────────────────────
+         self._placeholder = PlaceholderWidget(
+-            "3D-визуализация МРТ\n\n"
+-            "Загрузите МРТ через боковую панель,\n"
+-            "затем это окно отобразит интерактивную 3D-модель.\n\n"
+-            "Вращение — левая кнопка мыши\n"
+-            "Масштаб — колесо мыши\n"
+-            "Перемещение — правая кнопка мыши"
++            "3D-визуализация МРТ\n\nЗагрузите МРТ через боковую панель,\n"
++            "затем это окно отобразит\nинтерактивную 3D-модель мозга.\n\n"
++            "🖱 Вращение — левая кнопка мыши\n"
++            "🔍 Масштаб — колесо мыши\n"
++            "✋ Перемещение — правая кнопка мыши"
+         )
+         root.addWidget(self._placeholder)
+         self._placeholder.setVisible(True)
+         body_widget.setVisible(False)
+         self._body_widget = body_widget
+-        root.addWidget(self._placeholder)
+-        self._placeholder.setVisible(True)
+-        body_widget.setVisible(False)
+-        self._body_widget = body_widget
+ 
+     # ── Публичный API ─────────────────────────────────────────────────────────
+ 
+@@ -574,42 +621,87 @@
+ 
+     def _draw_sources(self):
+         """
+-        Рисует объём ФТ-источников внутри головы — та же палитра (hot),
+-        тот же логарифм мощности и те же пороги, что на основной странице.
++        Рисует объём ФТ-источников внутри головы:
++        • Светящиеся точки — топ-5% мощности (самые яркие активные зоны)
++        • Объёмное облако — threshold по логарифму мощности, cmap hot/plasma
+         """
+         ft = self._ft
+         if ft is None or ft.ft_grid is None:
+             return
++
+         try:
+             pows = ft.ft_grid.point_data["Power"]
+             valid = pows[pows > 0]
+             if len(valid) == 0:
+                 return
+ 
+-            # Точно те же вычисления log_min / log_max, что в Viewer.update_view
+-            log_all  = np.log10(valid + 1e-15)
+-            log_min  = float(log_all.min())
+-            log_max  = float(np.percentile(log_all, 99))   # brightness_pct≈99
++            log_pows = np.log10(valid + 1e-15)
++            log_min = float(log_pows.min())
++            # Обрезаем верхний хвост — топ-1% задаёт максимум цвета
++            log_max = float(np.percentile(log_pows, 99))
+ 
+-            all_log = np.log10(pows + 1e-15).astype(np.float32)
++            # ── Объёмное облако источников ───────────────────────────────
++            # Логарифмируем всю сетку
++            all_log = np.log10(ft.ft_grid.point_data["Power"] + 1e-15)
+             source_grid = ft.ft_grid.copy()
+-            source_grid.point_data["LogPower"] = all_log
++            source_grid.point_data["LogPower"] = all_log.astype(np.float32)
+ 
+-            # Threshold — отбрасываем фоновые воксели (как в _ft_slice_mesh)
+-            cloud = source_grid.threshold(log_min, scalars="LogPower")
++            # Порог: отображаем только верхние 30% по мощности (яркие источники)
++            thresh_val = float(np.percentile(log_pows, 70))
++            cloud = source_grid.threshold(thresh_val, scalars="LogPower")
+             if cloud.n_points > 0:
+                 self._plotter.add_mesh(
+                     cloud,
+                     scalars="LogPower",
++                    cmap="plasma",           # фиолетово-жёлтый, хорошо виден на коже
++                    clim=[thresh_val, log_max],
++                    opacity=0.55,
++                    name="ft_cloud",
++                    show_scalar_bar=False,
++                    ambient=0.5,             # высокий ambient → источники светятся сами
++                    diffuse=0.5,
++                    specular=0.0,
++                )
++
++            # ── Светящиеся "горячие точки" — топ 2% мощности ────────────
++            hot_thresh = float(np.percentile(log_pows, 98))
++            nx = len(ft.ft_x); ny = len(ft.ft_y); nz = len(ft.ft_z)
++            power_3d = pows.reshape((nx, ny, nz), order="F")
++            log_3d   = np.log10(power_3d + 1e-15)
++
++            hot_mask = log_3d >= hot_thresh
++            hi, hj, hk = np.where(hot_mask)
++            if len(hi) > 0:
++                pts = np.column_stack([
++                    ft.ft_x[hi], ft.ft_y[hj], ft.ft_z[hk]
++                ])
++                vals = log_3d[hi, hj, hk].astype(np.float32)
++
++                hot_cloud = pv.PolyData(pts.astype(np.float64))
++                hot_cloud.point_data["LogPower"] = vals
++
++                self._plotter.add_mesh(
++                    hot_cloud,
++                    scalars="LogPower",
+                     cmap="hot",
+-                    clim=[log_min, log_max],
+-                    opacity=0.75,
+-                    name="ft_cloud",
++                    clim=[hot_thresh, log_max],
++                    opacity=1.0,
++                    name="ft_hot",
+                     show_scalar_bar=False,
+-                    ambient=0.6,
+-                    diffuse=0.4,
++                    render_points_as_spheres=True,
++                    point_size=8,
++                    ambient=1.0,             # полностью самосветящиеся
++                    diffuse=0.0,
+                     specular=0.0,
+                 )
++
++            # ── Тонкая подпись ───────────────────────────────────────────
++            self._plotter.add_text(
++                "🔴 Горячие зоны (топ 2%)   🟣 Облако источников (топ 30%)",
++                name="ft_legend", color="#9060c0", font_size=7,
++                position="upper_left"
++            )
++
+         except Exception:
+             pass
+ 
+@@ -1102,7 +1194,7 @@
+             (self.PAGE_FT,       " ФТ / МРТ"),
+             (self.PAGE_RAW,      "  Сырые МЭГ"),
+             (self.PAGE_SPECTRUM, "  Анализ спектров"),
+-            (self.PAGE_MRI3D,    "  МРТ 3D (вращение)"),
++            (self.PAGE_MRI3D,    "🧠  МРТ 3D (вращение)"),
+         ]
+         self._mode_actions = []
+         for page_id, label in self._pages:

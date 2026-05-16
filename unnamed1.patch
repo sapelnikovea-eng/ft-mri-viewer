@@ -1,0 +1,384 @@
+Index: Main.py
+IDEA additional info:
+Subsystem: com.intellij.openapi.diff.impl.patch.CharsetEP
+<+>UTF-8
+===================================================================
+diff --git a/Main.py b/Main.py
+--- a/Main.py
++++ b/Main.py	(date 1778924076872)
+@@ -81,191 +81,21 @@
+     progress = pyqtSignal(str)
+     finished = pyqtSignal(bool, str)
+ 
+-    def __init__(self, ft: FT, fmin: float, fmax: float,
+-                 powerline: float = 0.0, quality: float = 0.0,
+-                 ampmin: float = 0.0, ampmax: float = 0.0,
+-                 discard_amp_min: bool = False, discard_amp_max: bool = False,
+-                 powmin: float = 0.0, powmax: float = 0.0,
+-                 discard_pow_min: bool = False, discard_pow_max: bool = False,
+-                 ampsum_min: float = 0.0, ampsum_max: float = 0.0,
+-                 discard_ampsum_min: bool = False, discard_ampsum_max: bool = False,
+-                 powsum_min: float = 0.0, powsum_max: float = 0.0,
+-                 discard_powsum_min: bool = False, discard_powsum_max: bool = False):
++    def __init__(self, ft: FT, fmin: float, fmax: float):
+         super().__init__()
+         self._ft = ft
+         self.fmin = fmin
+         self.fmax = fmax
+-        self.powerline = powerline
+-        self.quality = quality
+-        self.ampmin = ampmin
+-        self.ampmax = ampmax
+-        self.discard_amp_min = discard_amp_min
+-        self.discard_amp_max = discard_amp_max
+-        self.powmin = powmin
+-        self.powmax = powmax
+-        self.discard_pow_min = discard_pow_min
+-        self.discard_pow_max = discard_pow_max
+-        self.ampsum_min = ampsum_min
+-        self.ampsum_max = ampsum_max
+-        self.discard_ampsum_min = discard_ampsum_min
+-        self.discard_ampsum_max = discard_ampsum_max
+-        self.powsum_min = powsum_min
+-        self.powsum_max = powsum_max
+-        self.discard_powsum_min = discard_powsum_min
+-        self.discard_powsum_max = discard_powsum_max
+ 
+     @pyqtSlot()
+     def run(self):
+         try:
+-            self.progress.emit(f"Применение фильтра {self.fmin}–{self.fmax} Гц...")
+-            cells = getattr(self._ft, 'ft_cells', None)
+-
+-            # Если ft_cells доступен — применяем все 5 фильтров из FTViewer
+-            if cells is not None and hasattr(cells, 'shape'):
+-                cells = self._filter_cells(cells)
+-                # Если FT умеет принять отфильтрованный массив — передаём
+-                if hasattr(self._ft, 'apply_filtered_cells'):
+-                    self._ft.apply_filtered_cells(cells)
+-                else:
+-                    # Иначе — стандартный путь через update_power_grid
+-                    self._ft.update_power_grid(self.fmin, self.fmax)
+-            else:
+-                # ft_cells нет — стандартный путь (только полоса частот)
+-                self._ft.update_power_grid(self.fmin, self.fmax)
+-
++            self.progress.emit(f"Применение фильтра {self.fmin}-{self.fmax} Гц...")
++            self._ft.update_power_grid(self.fmin, self.fmax)
+             self.finished.emit(True, "")
+         except Exception as exc:
+             self.finished.emit(False, str(exc))
+ 
+-    def _filter_cells(self, cells: np.ndarray) -> np.ndarray:
+-        """
+-        Применяет все 5 типов фильтрации к массиву cells (N×7).
+-        Структура колонок — как в FTViewer:
+-          [:, 1] — частота (Гц)
+-          [:, 2] — индекс вокселя
+-          [:, 4] — мощность
+-          [:, 5] — качество сигнала
+-          [:, 6] — амплитуда
+-        """
+-
+-        # ── 1. Notch: вырезаем гармоники сетевой помехи ─────────────────
+-        # Удаляем строки, чья частота попадает в окно ±0.25 Гц вокруг
+-        # каждой гармоники частоты сети (60 Гц → 60, 120, 180…)
+-        if self.powerline > 0:
+-            numax_all = cells[:, 1].max()
+-            harmonics = self.powerline * np.arange(
+-                1, int(numax_all / self.powerline) + 1
+-            )
+-            nw2 = 0.25
+-            masks = [
+-                np.logical_and(cells[:, 1] > f - nw2, cells[:, 1] < f + nw2)
+-                for f in harmonics
+-            ]
+-            bad = np.where(np.any(np.array(masks), axis=0))[0]
+-            cells = np.delete(cells, bad, axis=0)
+-
+-        # ── 2. Полоса частот + минимальное качество сигнала ─────────────
+-        # Оставляем только строки в диапазоне [fmin, fmax] с quality ≥ порога
+-        mask_freq = np.logical_and(cells[:, 1] >= self.fmin,
+-                                   cells[:, 1] <= self.fmax)
+-        mask_qual = cells[:, 5] >= self.quality
+-        cells = cells[np.logical_and(mask_freq, mask_qual)]
+-
+-        if len(cells) == 0:
+-            return cells
+-
+-        # Делаем независимые копии для амплитуд и мощностей
+-        cellsa = cells.copy()  # будет фильтроваться по амплитуде
+-        cellsp = cells.copy()  # будет фильтроваться по мощности
+-
+-        # ── 3. Порог амплитуд ────────────────────────────────────────────
+-        # Если значение за порогом: либо зажать до порога (клиппинг),
+-        # либо удалить строку совсем (если стоит discard-флаг)
+-        if self.ampmin > 0:
+-            ind = np.nonzero(cellsa[:, 6] < self.ampmin)[0]
+-            cellsa[ind, 6] = self.ampmin          # клиппинг
+-            if self.discard_amp_min:
+-                cellsa = np.delete(cellsa, ind, axis=0)  # или удаление
+-
+-        if self.ampmax > 0:
+-            ind = np.nonzero(cellsa[:, 6] > self.ampmax)[0]
+-            cellsa[ind, 6] = self.ampmax
+-            if self.discard_amp_max:
+-                cellsa = np.delete(cellsa, ind, axis=0)
+-
+-        # ── 4. Порог мощностей ───────────────────────────────────────────
+-        if self.powmin > 0:
+-            ind = np.nonzero(cellsp[:, 4] < self.powmin)[0]
+-            cellsp[ind, 4] = self.powmin
+-            if self.discard_pow_min:
+-                cellsp = np.delete(cellsp, ind, axis=0)
+-
+-        if self.powmax > 0:
+-            ind = np.nonzero(cellsp[:, 4] > self.powmax)[0]
+-            cellsp[ind, 4] = self.powmax
+-            if self.discard_pow_max:
+-                cellsp = np.delete(cellsp, ind, axis=0)
+-
+-        # ── 5. Суммы по вокселям ────────────────────────────────────────
+-        # Суммируем мощность и амплитуду² всех диполей в каждом вокселе,
+-        # затем применяем пороги уже на эти суммы
+-        if len(cellsa) == 0 or len(cellsp) == 0:
+-            return cellsa  # нечего суммировать
+-
+-        max_idx_a = int(cellsa[:, 2].max()) + 1
+-        max_idx_p = int(cellsp[:, 2].max()) + 1
+-        amps2 = np.zeros(max_idx_a)
+-        pows2 = np.zeros(max_idx_p)
+-        np.add.at(amps2, cellsa[:, 2].astype(int), cellsa[:, 6] ** 2)
+-        np.add.at(pows2, cellsp[:, 2].astype(int), cellsp[:, 4])
+-
+-        # Уникальные вокселы
+-        uniqa = np.unique(cellsa[:, 2].astype(int))
+-        uniqp = np.unique(cellsp[:, 2].astype(int))
+-        ampsums = amps2[uniqa]
+-        powsums = pows2[uniqp]
+-
+-        # Пороги на суммы амплитуд²
+-        if self.ampsum_min > 0:
+-            bad = np.where(ampsums < self.ampsum_min)[0]
+-            if self.discard_ampsum_min:
+-                bad_voxels = uniqa[bad]
+-                cellsa = cellsa[~np.isin(cellsa[:, 2].astype(int), bad_voxels)]
+-            else:
+-                ampsums[bad] = self.ampsum_min
+-
+-        if self.ampsum_max > 0:
+-            bad = np.where(ampsums > self.ampsum_max)[0]
+-            if self.discard_ampsum_max:
+-                bad_voxels = uniqa[bad]
+-                cellsa = cellsa[~np.isin(cellsa[:, 2].astype(int), bad_voxels)]
+-            else:
+-                ampsums[bad] = self.ampsum_max
+-
+-        # Пороги на суммы мощностей
+-        if self.powsum_min > 0:
+-            bad = np.where(powsums < self.powsum_min)[0]
+-            if self.discard_powsum_min:
+-                bad_voxels = uniqp[bad]
+-                cellsp = cellsp[~np.isin(cellsp[:, 2].astype(int), bad_voxels)]
+-            else:
+-                powsums[bad] = self.powsum_min
+-
+-        if self.powsum_max > 0:
+-            bad = np.where(powsums > self.powsum_max)[0]
+-            if self.discard_powsum_max:
+-                bad_voxels = uniqp[bad]
+-                cellsp = cellsp[~np.isin(cellsp[:, 2].astype(int), bad_voxels)]
+-            else:
+-                powsums[bad] = self.powsum_max
+-
+-        # Возвращаем объединённый результат (пересечение вокселей)
+-        voxels_a = set(cellsa[:, 2].astype(int))
+-        voxels_p = set(cellsp[:, 2].astype(int))
+-        common = voxels_a & voxels_p
+-        result = cells[np.isin(cells[:, 2].astype(int), list(common))]
+-        return result
+-
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+ # Placeholder widget — универсальная заглушка с подписью
+@@ -1443,133 +1273,19 @@
+             self._view_coord_labels[key] = lbl_coord
+         side_layout.addWidget(views_grp)
+ 
+-        # ── Фильтр частот и расширенная фильтрация ──────────────────────
+-        filter_grp = QGroupBox("Фильтрация")
++        # ── Фильтр частот ───────────────────────────────────────────────
++        filter_grp = QGroupBox("Фильтр частот (Гц)")
+         filter_layout = QVBoxLayout(filter_grp)
+-        filter_layout.setSpacing(6)
+-
+-        # — Notch: подавление сетевой помехи —
+-        row_notch = QHBoxLayout()
+-        row_notch.addWidget(QLabel("Сеть (Гц):"))
+-        self.spin_powerline = QDoubleSpinBox()
+-        self.spin_powerline.setRange(0, 1000)
+-        self.spin_powerline.setDecimals(1)
+-        self.spin_powerline.setValue(60.0)
+-        self.spin_powerline.setToolTip("Частота сети: 50 или 60 Гц. 0 — отключить Notch-фильтр.")
+-        row_notch.addWidget(self.spin_powerline)
+-        filter_layout.addLayout(row_notch)
+-
+-        # — Полоса частот —
+         row1 = QHBoxLayout()
+-        row1.addWidget(QLabel("Гц мин:"))
++        row1.addWidget(QLabel("Min:"))
+         self.spin_fmin = QDoubleSpinBox()
+         self.spin_fmin.setRange(0, 1000); self.spin_fmin.setValue(1.0); self.spin_fmin.setDecimals(1)
+         row1.addWidget(self.spin_fmin)
+-        row1.addWidget(QLabel("макс:"))
++        row1.addWidget(QLabel("Max:"))
+         self.spin_fmax = QDoubleSpinBox()
+         self.spin_fmax.setRange(0, 1000); self.spin_fmax.setValue(100.0); self.spin_fmax.setDecimals(1)
+         row1.addWidget(self.spin_fmax)
+         filter_layout.addLayout(row1)
+-
+-        # — Качество сигнала —
+-        row_q = QHBoxLayout()
+-        row_q.addWidget(QLabel("Качество ≥:"))
+-        self.spin_quality = QDoubleSpinBox()
+-        self.spin_quality.setRange(0, 1e6)
+-        self.spin_quality.setDecimals(4)
+-        self.spin_quality.setValue(0.0)
+-        self.spin_quality.setToolTip("Минимальный показатель качества сигнала. 0 — без ограничения.")
+-        row_q.addWidget(self.spin_quality)
+-        filter_layout.addLayout(row_q)
+-
+-        # — Порог амплитуд —
+-        lbl_amp = QLabel("Амплитуды  мин / макс:")
+-        lbl_amp.setStyleSheet("color:#888; font-size:11px;")
+-        filter_layout.addWidget(lbl_amp)
+-        row_amp = QHBoxLayout()
+-        self.spin_ampmin = QDoubleSpinBox()
+-        self.spin_ampmin.setRange(0, 1e12); self.spin_ampmin.setDecimals(4); self.spin_ampmin.setValue(0.0)
+-        self.spin_ampmin.setToolTip("0 — не применять")
+-        self.spin_ampmax = QDoubleSpinBox()
+-        self.spin_ampmax.setRange(0, 1e12); self.spin_ampmax.setDecimals(4); self.spin_ampmax.setValue(0.0)
+-        self.spin_ampmax.setToolTip("0 — не применять")
+-        row_amp.addWidget(self.spin_ampmin)
+-        row_amp.addWidget(QLabel("–"))
+-        row_amp.addWidget(self.spin_ampmax)
+-        filter_layout.addLayout(row_amp)
+-
+-        row_amp_disc = QHBoxLayout()
+-        self.chk_discard_ampmin = self._make_checkbox("удалять < мин")
+-        self.chk_discard_ampmax = self._make_checkbox("удалять > макс")
+-        row_amp_disc.addWidget(self.chk_discard_ampmin)
+-        row_amp_disc.addWidget(self.chk_discard_ampmax)
+-        filter_layout.addLayout(row_amp_disc)
+-
+-        # — Порог мощностей —
+-        lbl_pow = QLabel("Мощности  мин / макс:")
+-        lbl_pow.setStyleSheet("color:#888; font-size:11px;")
+-        filter_layout.addWidget(lbl_pow)
+-        row_pow = QHBoxLayout()
+-        self.spin_powmin = QDoubleSpinBox()
+-        self.spin_powmin.setRange(0, 1e12); self.spin_powmin.setDecimals(4); self.spin_powmin.setValue(0.0)
+-        self.spin_powmin.setToolTip("0 — не применять")
+-        self.spin_powmax = QDoubleSpinBox()
+-        self.spin_powmax.setRange(0, 1e12); self.spin_powmax.setDecimals(4); self.spin_powmax.setValue(0.0)
+-        self.spin_powmax.setToolTip("0 — не применять")
+-        row_pow.addWidget(self.spin_powmin)
+-        row_pow.addWidget(QLabel("–"))
+-        row_pow.addWidget(self.spin_powmax)
+-        filter_layout.addLayout(row_pow)
+-
+-        row_pow_disc = QHBoxLayout()
+-        self.chk_discard_powmin = self._make_checkbox("удалять < мин")
+-        self.chk_discard_powmax = self._make_checkbox("удалять > макс")
+-        row_pow_disc.addWidget(self.chk_discard_powmin)
+-        row_pow_disc.addWidget(self.chk_discard_powmax)
+-        filter_layout.addLayout(row_pow_disc)
+-
+-        # — Суммы по вокселям —
+-        lbl_sum = QLabel("Суммы по вокселям:")
+-        lbl_sum.setStyleSheet("color:#888; font-size:11px;")
+-        filter_layout.addWidget(lbl_sum)
+-
+-        row_amps = QHBoxLayout()
+-        row_amps.addWidget(QLabel("∑amp²:"))
+-        self.spin_ampsum_min = QDoubleSpinBox()
+-        self.spin_ampsum_min.setRange(0, 1e15); self.spin_ampsum_min.setDecimals(2); self.spin_ampsum_min.setValue(0.0)
+-        self.spin_ampsum_max = QDoubleSpinBox()
+-        self.spin_ampsum_max.setRange(0, 1e15); self.spin_ampsum_max.setDecimals(2); self.spin_ampsum_max.setValue(0.0)
+-        row_amps.addWidget(self.spin_ampsum_min)
+-        row_amps.addWidget(QLabel("–"))
+-        row_amps.addWidget(self.spin_ampsum_max)
+-        filter_layout.addLayout(row_amps)
+-
+-        row_amps_disc = QHBoxLayout()
+-        self.chk_discard_ampsum_min = self._make_checkbox("удалять < мин")
+-        self.chk_discard_ampsum_max = self._make_checkbox("удалять > макс")
+-        row_amps_disc.addWidget(self.chk_discard_ampsum_min)
+-        row_amps_disc.addWidget(self.chk_discard_ampsum_max)
+-        filter_layout.addLayout(row_amps_disc)
+-
+-        row_pows = QHBoxLayout()
+-        row_pows.addWidget(QLabel("∑pow:"))
+-        self.spin_powsum_min = QDoubleSpinBox()
+-        self.spin_powsum_min.setRange(0, 1e15); self.spin_powsum_min.setDecimals(2); self.spin_powsum_min.setValue(0.0)
+-        self.spin_powsum_max = QDoubleSpinBox()
+-        self.spin_powsum_max.setRange(0, 1e15); self.spin_powsum_max.setDecimals(2); self.spin_powsum_max.setValue(0.0)
+-        row_pows.addWidget(self.spin_powsum_min)
+-        row_pows.addWidget(QLabel("–"))
+-        row_pows.addWidget(self.spin_powsum_max)
+-        filter_layout.addLayout(row_pows)
+-
+-        row_pows_disc = QHBoxLayout()
+-        self.chk_discard_powsum_min = self._make_checkbox("удалять < мин")
+-        self.chk_discard_powsum_max = self._make_checkbox("удалять > макс")
+-        row_pows_disc.addWidget(self.chk_discard_powsum_min)
+-        row_pows_disc.addWidget(self.chk_discard_powsum_max)
+-        filter_layout.addLayout(row_pows_disc)
+-
+-        # — Кнопка применить —
+         self.btn_apply_filter = self._make_btn("Применить фильтр", self.ACCENT_BLUE, self._apply_filter)
+         self.btn_apply_filter.setEnabled(False)
+         filter_layout.addWidget(self.btn_apply_filter)
+@@ -1662,13 +1378,6 @@
+         btn.clicked.connect(slot)
+         return btn
+ 
+-    @staticmethod
+-    def _make_checkbox(text: str):
+-        from PyQt6.QtWidgets import QCheckBox
+-        chk = QCheckBox(text)
+-        chk.setStyleSheet("font-size:10px; color:#888;")
+-        return chk
+-
+     @staticmethod
+     def _make_status_label(text: str) -> QLabel:
+         lbl = QLabel(text)
+@@ -1791,27 +1500,7 @@
+             return
+         self._set_busy(True)
+         self.status_bar.showMessage("Применение фильтра...")
+-        self._worker = FTFilterWorker(
+-            self.ft, fmin, fmax,
+-            powerline=self.spin_powerline.value(),
+-            quality=self.spin_quality.value(),
+-            ampmin=self.spin_ampmin.value(),
+-            ampmax=self.spin_ampmax.value(),
+-            discard_amp_min=self.chk_discard_ampmin.isChecked(),
+-            discard_amp_max=self.chk_discard_ampmax.isChecked(),
+-            powmin=self.spin_powmin.value(),
+-            powmax=self.spin_powmax.value(),
+-            discard_pow_min=self.chk_discard_powmin.isChecked(),
+-            discard_pow_max=self.chk_discard_powmax.isChecked(),
+-            ampsum_min=self.spin_ampsum_min.value(),
+-            ampsum_max=self.spin_ampsum_max.value(),
+-            discard_ampsum_min=self.chk_discard_ampsum_min.isChecked(),
+-            discard_ampsum_max=self.chk_discard_ampsum_max.isChecked(),
+-            powsum_min=self.spin_powsum_min.value(),
+-            powsum_max=self.spin_powsum_max.value(),
+-            discard_powsum_min=self.chk_discard_powsum_min.isChecked(),
+-            discard_powsum_max=self.chk_discard_powsum_max.isChecked(),
+-        )
++        self._worker = FTFilterWorker(self.ft, fmin, fmax)
+         self._thread = QThread(self)
+         self._worker.moveToThread(self._thread)
+         self._thread.started.connect(self._worker.run)

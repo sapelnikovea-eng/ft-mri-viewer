@@ -16,7 +16,7 @@ import pyvista as pv
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, pyqtSlot, QEvent
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QPushButton, QLabel, QFileDialog,
+    QHBoxLayout, QPushButton, QLabel, QFileDialog, QLineEdit,
     QStatusBar, QGroupBox, QProgressBar,
     QMessageBox, QFrame, QDoubleSpinBox, QStackedWidget,
     QToolButton, QMenu, QSlider
@@ -227,6 +227,580 @@ class RawSignalViewer(QWidget):
         bottom_widget = QWidget()
         bottom_widget.setLayout(bottom)
         root.addWidget(bottom_widget, stretch=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MRI3DViewer — интерактивный 3D-вид МРТ с вращением
+# ─────────────────────────────────────────────────────────────────────────────
+
+class MRI3DViewer(QWidget):
+    """
+    Отдельный виджет для трёхмерного просмотра МРТ с возможностью вращения.
+
+    Возможности:
+      • Изоповерхность МРТ (метод marching cubes) — можно вращать мышью
+      • Три ортогональных полупрозрачных среза (сагиттальный, корональный, аксиальный)
+      • Слайдеры для сдвига каждого среза
+      • Кнопки сброса камеры и переключения видимости объектов
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mri: Optional[MRI] = None
+        self._ft = None
+        self._sensors_mesh = None
+        self._iso_value: float = 80
+        self._show_iso     = True
+        self._show_slices  = False
+        self._show_sources = True
+        self._show_helmet  = True
+        self._ix = self._iy = self._iz = 0
+        # Двухуровневый кэш изоповерхности:
+        #   _cached_grid_data  — тяжёлое (Otsu + fill + erosion), только при смене МРТ
+        #   _cached_iso_mesh   — лёгкое (contour + smooth), при смене порога/множителя
+        self._cached_grid_data = None  # (grid: pv.RectilinearGrid, iso_val: float)
+        self._cached_iso_mesh = None   # pv.PolyData после smooth/normals
+        self._contour_mult: float = 0.1   # множитель contour_val = iso_val * mult
+        self._show_sensors = True
+        self._build_ui()
+
+    # ── Построение интерфейса ─────────────────────────────────────────────────
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ── Панель управления (сверху) ───────────────────────────────────
+        ctrl = QWidget()
+        ctrl.setFixedHeight(46)
+        ctrl.setStyleSheet("background:#2a2a2a; border-bottom:1px solid #333;")
+        ctrl_layout = QHBoxLayout(ctrl)
+        ctrl_layout.setContentsMargins(10, 4, 10, 4)
+        ctrl_layout.setSpacing(8)
+
+        self._lbl_status = QLabel("МРТ не загружено")
+        self._lbl_status.setStyleSheet("color:#888; font-size:12px;")
+        ctrl_layout.addWidget(self._lbl_status)
+        ctrl_layout.addStretch()
+
+        # Кнопка изоповерхность вкл/выкл
+        self._btn_iso = QPushButton(" Изоповерхность")
+        self._btn_iso.setCheckable(True)
+        self._btn_iso.setChecked(True)
+        self._btn_iso.setFixedHeight(30)
+        self._btn_iso.setStyleSheet(
+            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+            "QPushButton:checked{background:#1976D2;}"
+            "QPushButton:hover{background:#455a64;}"
+        )
+        self._btn_iso.toggled.connect(self._on_toggle_iso)
+        ctrl_layout.addWidget(self._btn_iso)
+
+        # Кнопка срезы вкл/выкл
+        self._btn_slices = QPushButton(" Срезы")
+        self._btn_slices.setCheckable(True)
+        self._btn_slices.setChecked(False)    # по умолчанию выключены
+        self._btn_slices.setFixedHeight(30)
+        self._btn_slices.setStyleSheet(
+            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+            "QPushButton:checked{background:#2e7d32;}"
+            "QPushButton:hover{background:#455a64;}"
+        )
+        self._btn_slices.toggled.connect(self._on_toggle_slices)
+        ctrl_layout.addWidget(self._btn_slices)
+
+        # Кнопка источники ФТ вкл/выкл
+        self._btn_sources = QPushButton(" Источники ФТ")
+        self._btn_sources.setCheckable(True)
+        self._btn_sources.setChecked(True)
+        self._btn_sources.setFixedHeight(30)
+        self._btn_sources.setStyleSheet(
+            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+            "QPushButton:checked{background:#7b1fa2;}"
+            "QPushButton:hover{background:#455a64;}"
+        )
+        self._btn_sources.toggled.connect(self._on_toggle_sources)
+        ctrl_layout.addWidget(self._btn_sources)
+
+        # Кнопка датчики вкл/выкл
+        self._btn_helmet = QPushButton(" Датчики")
+        self._btn_helmet.setCheckable(True)
+        self._btn_helmet.setChecked(True)
+        self._btn_helmet.setFixedHeight(30)
+        self._btn_helmet.setStyleSheet(
+            "QPushButton{background:#37474f;color:#fff;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+            "QPushButton:checked{background:#00838f;}"
+            "QPushButton:hover{background:#455a64;}"
+        )
+        self._btn_helmet.toggled.connect(self._on_toggle_helmet)
+        ctrl_layout.addWidget(self._btn_helmet)
+
+        # Кнопка сброс камеры
+        btn_reset_cam = QPushButton("⟳ Камера")
+        btn_reset_cam.setFixedHeight(30)
+        btn_reset_cam.setStyleSheet(
+            "QPushButton{background:#4a4a4a;color:#ccc;border:none;border-radius:5px;padding:0 10px;font-size:12px;}"
+            "QPushButton:hover{background:#5a5a5a;}"
+        )
+        btn_reset_cam.clicked.connect(self._reset_camera)
+        ctrl_layout.addWidget(btn_reset_cam)
+
+        root.addWidget(ctrl)
+
+        # ── Основная область: 3D-плоттер + правая панель срезов ─────────
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        # 3D PyVista виджет
+        self._plotter = QtInteractor(self, border=False)
+        self._plotter.set_background("#0d0d0d")
+        body.addWidget(self._plotter.interactor, stretch=1)
+
+        # Правая панель — слайдеры срезов
+        right = QWidget()
+        right.setFixedWidth(160)
+        right.setStyleSheet("background:#222;")
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(8, 12, 8, 12)
+        right_layout.setSpacing(14)
+
+        # Порог изоповерхности
+        right_layout.addSpacing(8)
+        lbl_iso = QLabel("Порог\nизоповерхности")
+        lbl_iso.setStyleSheet("color:#aaa;font-size:11px;")
+        lbl_iso.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        right_layout.addWidget(lbl_iso)
+
+        self._sld_iso_thresh = QSlider(Qt.Orientation.Horizontal)
+        self._sld_iso_thresh.setRange(50, 99)  # 50–99% перцентиль — зона ткани
+        self._sld_iso_thresh.setValue(85)       # 85% — хороший старт для кожи
+        self._sld_iso_thresh.setStyleSheet("""
+            QSlider::groove:horizontal{background:#333;height:6px;border-radius:3px;}
+            QSlider::handle:horizontal{background:#fff;width:14px;height:14px;margin:-4px 0;border-radius:7px;}
+            QSlider::sub-page:horizontal{background:#aaa;border-radius:3px;}
+        """)
+        self._sld_iso_thresh.valueChanged.connect(self._on_iso_thresh_changed)
+        right_layout.addWidget(self._sld_iso_thresh)
+
+        # Множитель контура — вводится вручную, применяется по Enter
+        right_layout.addSpacing(8)
+        lbl_mult = QLabel("Множитель контура")
+        lbl_mult.setStyleSheet("color:#aaa;font-size:11px;")
+        lbl_mult.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lbl_mult.setWordWrap(True)
+        right_layout.addWidget(lbl_mult)
+
+        mult_row = QHBoxLayout()
+        mult_row.setSpacing(4)
+
+        self._edit_contour_mult = QLineEdit(f"{self._contour_mult:.2f}")
+        self._edit_contour_mult.setFixedHeight(28)
+        self._edit_contour_mult.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._edit_contour_mult.setToolTip(
+            "contour_val = iso_val × множитель\nДиапазон: 0.01 – 2.0\nНажмите Enter для применения"
+        )
+        self._edit_contour_mult.setStyleSheet(
+            "QLineEdit{background:#333;border:1px solid #555;"
+            "border-radius:4px;color:white;padding:2px 6px;font-size:12px;}"
+            "QLineEdit:focus{border:1px solid #00838f;}"
+        )
+        self._edit_contour_mult.returnPressed.connect(self._on_contour_mult_enter)
+        mult_row.addWidget(self._edit_contour_mult)
+
+        btn_apply_mult = QPushButton("↵")
+        btn_apply_mult.setFixedSize(28, 28)
+        btn_apply_mult.setToolTip("Применить (Enter)")
+        btn_apply_mult.setStyleSheet(
+            "QPushButton{background:#00838f;color:#fff;border:none;"
+            "border-radius:4px;font-size:14px;font-weight:500;}"
+            "QPushButton:hover{background:#00acc1;}"
+            "QPushButton:pressed{background:#006978;}"
+        )
+        btn_apply_mult.clicked.connect(self._on_contour_mult_enter)
+        mult_row.addWidget(btn_apply_mult)
+
+        right_layout.addLayout(mult_row)
+
+        lbl_mult_hint = QLabel("0.01 – 2.0 · Enter")
+        lbl_mult_hint.setStyleSheet("color:#555;font-size:10px;")
+        lbl_mult_hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        right_layout.addWidget(lbl_mult_hint)
+
+        right_layout.addStretch()
+        body.addWidget(right)
+
+        body_widget = QWidget()
+        body_widget.setLayout(body)
+        root.addWidget(body_widget, stretch=1)
+
+        # ── Placeholder при отсутствии данных ────────────────────────────
+        self._placeholder = PlaceholderWidget(
+            "3D-визуализация МРТ\n\nЗагрузите МРТ через боковую панель,\n"
+            "затем это окно отобразит\nинтерактивную 3D-модель мозга.\n\n"
+            "🖱 Вращение — левая кнопка мыши\n"
+            " Масштаб — колесо мыши\n"
+            " Перемещение — правая кнопка мыши"
+        )
+        root.addWidget(self._placeholder)
+        self._placeholder.setVisible(True)
+        body_widget.setVisible(False)
+        self._body_widget = body_widget
+
+    # ── Публичный API ─────────────────────────────────────────────────────────
+
+    def set_mri(self, mri: MRI):
+        """Загрузка МРТ — сбрасывает кэш и пересчитывает изоповерхность."""
+        self._mri = mri
+        self._cached_iso_mesh = None  # новое МРТ — кэш невалиден
+        self._cached_grid_data = None
+        self._ix = len(mri.x_vals) // 2
+        self._iy = len(mri.y_vals) // 2
+        self._iz = len(mri.z_vals) // 2
+        self._lbl_status.setText(
+            f"МРТ: {len(mri.x_vals)}×{len(mri.y_vals)}×{len(mri.z_vals)} вокселей"
+        )
+        self._lbl_status.setStyleSheet("color:#66bb6a; font-size:12px;")
+        self._placeholder.setVisible(False)
+        self._body_widget.setVisible(True)
+        self._rebuild_scene()
+
+    def set_ft(self, ft):
+        """Загрузка/фильтрация ФТ — перерисовывает только оверлеи (быстро)."""
+        self._ft = ft
+        if self._mri is not None:
+            self._redraw_overlays()
+
+    def set_sensors(self, sensors):
+        """Загрузка датчиков — перерисовывает только шлем."""
+        self._sensors_mesh = sensors.sensors_mesh if sensors is not None else None
+        if self._mri is not None:
+            self._redraw_overlays()
+
+    def reset(self):
+        self._mri = None
+        self._cached_iso_mesh = None
+        self._cached_grid_data = None
+        self._plotter.clear()
+        self._placeholder.setVisible(True)
+        self._body_widget.setVisible(False)
+        self._lbl_status.setText("МРТ не загружено")
+        self._lbl_status.setStyleSheet("color:#888; font-size:12px;")
+
+    def cleanup(self):
+        try:
+            self._plotter.close()
+        except Exception:
+            pass
+
+    # ── Приватные методы ──────────────────────────────────────────────────────
+
+    def _compute_grid_data(self, data: np.ndarray):
+        """
+        Тяжёлая часть: Otsu + fill_holes + erosion/dilation → (grid, iso_val).
+        Результат кэшируется в self._cached_grid_data.
+        Вызывается ТОЛЬКО при загрузке нового МРТ — может занимать 5–20 с.
+        """
+        try:
+            from scipy import ndimage as ndi
+            _has_scipy = True
+        except ImportError:
+            _has_scipy = False
+
+        mri = self._mri
+        vmax = float(data.max())
+        if vmax == 0:
+            return None
+
+        # Otsu через numpy
+        hist, bin_edges = np.histogram(data.ravel(), bins=256)
+        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        total = hist.sum()
+        best_thresh = bin_centers[1]
+        best_icv = 0.0
+        cum_hist = np.cumsum(hist)
+        cum_mean = np.cumsum(hist * bin_centers)
+        total_mean = cum_mean[-1]
+        for i in range(1, len(hist)):
+            w0 = cum_hist[i] / total
+            w1 = 1.0 - w0
+            if w0 == 0 or w1 == 0:
+                continue
+            mu0 = cum_mean[i] / (cum_hist[i] + 1e-9)
+            mu1 = (total_mean - cum_mean[i]) / (total - cum_hist[i] + 1e-9)
+            icv = w0 * w1 * (mu0 - mu1) ** 2
+            if icv > best_icv:
+                best_icv = icv
+                best_thresh = bin_centers[i]
+
+        iso_val = float(np.clip(best_thresh, vmax * 0.02, vmax * 0.98))
+
+        # Маска + fill_holes
+        mask = (data >= iso_val).astype(np.uint8)
+        if _has_scipy:
+            if mask.size < 20_000_000:
+                mask_filled = ndi.binary_fill_holes(mask).astype(np.uint8)
+            else:
+                mask_filled = np.zeros_like(mask)
+                for k in range(mask.shape[2]):
+                    mask_filled[:, :, k] = ndi.binary_fill_holes(mask[:, :, k])
+                mask_filled = mask_filled.astype(np.uint8)
+            struct = ndi.generate_binary_structure(3, 1)
+            mask_clean = ndi.binary_erosion(mask_filled, structure=struct,
+                                            iterations=1).astype(np.uint8)
+            mask_clean = ndi.binary_dilation(mask_clean, structure=struct,
+                                             iterations=1).astype(np.uint8)
+        else:
+            mask_clean = mask
+
+        data_clean = data * mask_clean
+        grid = pv.RectilinearGrid(mri.x_vals, mri.y_vals, mri.z_vals)
+        grid.point_data["MRI"] = data_clean.flatten(order="F")
+
+        return grid, iso_val
+
+    def _compute_iso_from_grid(self) -> Optional[object]:
+        """
+        Быстрая часть: contour + connectivity + smooth.
+        Использует уже готовый _cached_grid_data.
+        Вызывается при каждом изменении порога или множителя — ~0.5–2 с.
+        """
+        if self._cached_grid_data is None:
+            return None
+        grid, iso_val = self._cached_grid_data
+        contour_val = iso_val * self._contour_mult
+        iso = grid.contour([contour_val], scalars="MRI")
+        if iso.n_points < 100:
+            return None
+        iso = iso.connectivity(largest=True)
+        iso = iso.smooth(n_iter=50, relaxation_factor=0.1)
+        iso = iso.compute_normals(auto_orient_normals=True, consistent_normals=True)
+        return iso
+
+    def _rebuild_scene(self):
+        """
+        Полная перерисовка: изоповерхность (из кэша или вычисляется),
+        оверлеи (источники, шлем, срезы).
+        """
+        if self._mri is None:
+            return
+        self._plotter.clear()
+        self._plotter.set_background("#2a2a2a", top="#2a2a2a")
+
+        data = self._mri.mri_data.astype(np.float32)
+
+        # ── Изоповерхность — двухуровневый кэш ─────────────────────────────
+        if self._show_iso:
+            if self._cached_grid_data is None:
+                # Тяжело (один раз при загрузке МРТ)
+                self._cached_grid_data = self._compute_grid_data(data)
+                self._cached_iso_mesh = None  # сбрасываем зависимый кэш
+            if self._cached_iso_mesh is None:
+                # Быстро (при смене порога / множителя)
+                self._cached_iso_mesh = self._compute_iso_from_grid()
+            if self._cached_iso_mesh is not None:
+                self._plotter.add_mesh(
+                    self._cached_iso_mesh,
+                    color="#5c5c5c",
+                    opacity=0.3,
+                    name="mri_iso",
+                    show_scalar_bar=False,
+                    smooth_shading=True,
+                    pbr=True,
+                    metallic=0.0,
+                    roughness=0.8,
+                    ambient=0.15,
+                    diffuse=0.9,
+                    specular=0.5,
+                    specular_power=15,
+                )
+
+        # ── Оверлеи ──────────────────────────────────────────────────────
+        self._draw_overlays_internal()
+
+        self._plotter.add_text(
+            "ЛКМ — вращение  |  Колесо — зум  |  ПКМ — перемещение",
+            name="hint_3d", color="#2a3a5a", font_size=7, position="lower_left"
+        )
+        self._plotter.view_isometric()
+        self._plotter.reset_camera_clipping_range()
+        self._plotter.render()
+
+    def _redraw_overlays(self):
+        """
+        Быстрая перерисовка только оверлеев (источники, шлем, срезы)
+        без пересчёта изоповерхности. Вызывается при фильтрации ФТ.
+        """
+        if self._mri is None:
+            return
+        # Убираем только акторы оверлеев, не трогая изоповерхность
+        for name in ("ft_cloud", "sensors_3d",
+                     "cor_slice", "sag_slice", "axi_slice",
+                     "cor_slice_edge", "sag_slice_edge", "axi_slice_edge"):
+            self._plotter.remove_actor(name)
+
+        self._draw_overlays_internal()
+        self._plotter.render()
+
+    def _draw_overlays_internal(self):
+        """Рисует источники, шлем и срезы (без изоповерхности и без render)."""
+        mri = self._mri
+
+        if self._show_slices:
+            grid_orig = pv.RectilinearGrid(mri.x_vals, mri.y_vals, mri.z_vals)
+            grid_orig.point_data["MRI"] = mri.mri_data.astype(np.float32).flatten(order="F")
+            self._add_slice(grid_orig, "x", self._ix)
+            self._add_slice(grid_orig, "y", self._iy)
+            self._add_slice(grid_orig, "z", self._iz)
+
+        if self._show_sources:
+            self._draw_sources()
+
+        if self._show_helmet:
+            self._draw_helmet()
+
+    def _draw_sources(self):
+        """Источники ФТ — точно та же логика что в _draw_3d основного Viewer."""
+        ft = self._ft
+        if ft is None or ft.voxels_mesh is None:
+            return
+        try:
+            pows = ft.voxels_mesh.point_data["Power"]
+            valid = pows[pows > 0]
+            if len(valid) == 0:
+                return
+            log_all = np.log10(valid + 1e-15)
+            log_min = float(log_all.min())
+            log_max = float(np.percentile(log_all, 99))
+            ft.voxels_mesh.point_data["LogPower"] = np.log10(pows + 1e-15)
+            self._plotter.add_mesh(
+                ft.voxels_mesh,
+                scalars="LogPower",
+                cmap="hot",
+                clim=[log_min, log_max],
+                opacity=0.8,
+                name="ft_cloud",
+                show_scalar_bar=False,
+            )
+        except Exception:
+            pass
+
+    def _draw_helmet(self):
+        """Шлем датчиков — cyan сферы как в _draw_3d."""
+        if self._sensors_mesh is None:
+            return
+        try:
+            self._plotter.add_mesh(
+                self._sensors_mesh,
+                color="cyan",
+                name="sensors_3d",
+                render_points_as_spheres=True,
+                point_size=8,
+                opacity=0.8,
+            )
+        except Exception:
+            pass
+
+    def _add_slice(self, grid: pv.RectilinearGrid, axis: str, idx: int):
+        """Добавляет один полупрозрачный срез вдоль заданной оси."""
+        mri = self._mri
+        axis_map = {
+            "x": (mri.x_vals, "cor_slice"),
+            "y": (mri.y_vals, "sag_slice"),
+            "z": (mri.z_vals, "axi_slice"),
+        }
+        vals, name = axis_map[axis]
+        idx = max(0, min(idx, len(vals) - 1))
+        coord = float(vals[idx])
+
+        normal_map = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}
+        color_map  = {"x": "#ff6060", "y": "#60aaff", "z": "#60dd80"}
+
+        cx = float(mri.x_vals[self._ix])
+        cy = float(mri.y_vals[self._iy])
+        cz = float(mri.z_vals[self._iz])
+        origin = (
+            coord if axis == "x" else cx,
+            coord if axis == "y" else cy,
+            coord if axis == "z" else cz,
+        )
+        slc = grid.slice(normal=normal_map[axis], origin=origin)
+        if slc.n_points > 0:
+            # opacity=0.40 — срез виден, но не перекрывает изоповерхность
+            self._plotter.add_mesh(
+                slc, scalars="MRI", cmap="gray",
+                opacity=0.40, name=name,
+                show_scalar_bar=False,
+                ambient=0.4,
+            )
+            try:
+                edges = slc.extract_feature_edges(
+                    boundary_edges=True, feature_edges=False,
+                    manifold_edges=False, non_manifold_edges=False,
+                )
+                if edges.n_points > 0:
+                    self._plotter.add_mesh(
+                        edges, color=color_map[axis],
+                        line_width=2.0, name=f"{name}_edge",
+                        show_scalar_bar=False,
+                    )
+            except Exception:
+                pass
+
+    # ── Слоты ─────────────────────────────────────────────────────────────────
+
+    def _on_toggle_sources(self, checked: bool):
+        self._show_sources = checked
+        self._redraw_overlays()
+
+    def _on_toggle_iso(self, checked: bool):
+        self._show_iso = checked
+        self._rebuild_scene()   # изоповерхность — из кэша, быстро
+
+    def _on_toggle_slices(self, checked: bool):
+        self._show_slices = checked
+        self._redraw_overlays()
+
+    def _on_iso_thresh_changed(self, value: int):
+        self._iso_value = value / 100.0
+        if self._show_iso and self._mri is not None:
+            self._cached_iso_mesh = None   # сброс кэша при смене порога
+            self._rebuild_scene()
+
+    def _on_contour_mult_enter(self):
+        """Применяет множитель контура при нажатии Enter или кнопки ↵."""
+        text = self._edit_contour_mult.text().strip().replace(",", ".")
+        try:
+            value = float(text)
+        except ValueError:
+            # Некорректный ввод — возвращаем текущее значение
+            self._edit_contour_mult.setText(f"{self._contour_mult:.2f}")
+            return
+        value = max(0.01, min(2.0, value))
+        self._edit_contour_mult.setText(f"{value:.2f}")
+        if abs(value - self._contour_mult) < 1e-9:
+            return  # ничего не изменилось
+        self._contour_mult = value
+        if self._show_iso and self._mri is not None:
+            self._cached_iso_mesh = None  # сброс только быстрого кэша
+            self._rebuild_scene()
+
+    def _on_contour_mult_changed(self, value: float):
+        self._contour_mult = value
+        if self._show_iso and self._mri is not None:
+            self._cached_iso_mesh = None   # сброс кэша — пересчитать контур
+            self._rebuild_scene()
+
+    def _on_toggle_helmet(self, checked: bool):
+        self._show_helmet = checked
+        self._redraw_overlays()
+
+    def _reset_camera(self):
+        if self._mri is not None:
+            self._plotter.view_isometric()
+            self._plotter.reset_camera_clipping_range()
+            self._plotter.render()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -562,6 +1136,7 @@ class MainWindow(QMainWindow):
     PAGE_FT       = 0
     PAGE_RAW      = 1
     PAGE_SPECTRUM = 2
+    PAGE_MRI3D    = 3
 
     def __init__(self):
         super().__init__()
@@ -625,6 +1200,7 @@ class MainWindow(QMainWindow):
             (self.PAGE_FT,       " ФТ / МРТ"),
             (self.PAGE_RAW,      "  Сырые МЭГ"),
             (self.PAGE_SPECTRUM, "  Анализ спектров"),
+            (self.PAGE_MRI3D,    "  МРТ 3D (вращение)"),
         ]
         self._mode_actions = []
         for page_id, label in self._pages:
@@ -762,10 +1338,12 @@ class MainWindow(QMainWindow):
 
         self.raw_viewer      = RawSignalViewer(self)
         self.spectrum_viewer = SpectrumViewer(self)
+        self.mri3d_viewer    = MRI3DViewer(self)
 
         self.stack.addWidget(self.viewer)           # PAGE_FT       = 0
         self.stack.addWidget(self.raw_viewer)       # PAGE_RAW      = 1
         self.stack.addWidget(self.spectrum_viewer)  # PAGE_SPECTRUM = 2
+        self.stack.addWidget(self.mri3d_viewer)     # PAGE_MRI3D    = 3
         self.stack.setCurrentIndex(self.PAGE_FT)
 
         root_layout.addWidget(self.stack)
@@ -863,6 +1441,8 @@ class MainWindow(QMainWindow):
             return
         worker: FTLoader = self._worker
         self.viewer.init_ft(self.ft, self.sensors if worker.sensors_ok else None)
+        self.mri3d_viewer.set_ft(self.ft)
+        self.mri3d_viewer.set_sensors(self.sensors if worker.sensors_ok else None)
         self.btn_meg.setText("✓  ФТ загружена")
         self.lbl_meg.setText(f"Датчики: {'✓' if worker.sensors_ok else '–'}")
         self.btn_mri.setEnabled(True)
@@ -892,7 +1472,8 @@ class MainWindow(QMainWindow):
             self.btn_mri.setText("✓  МРТ (фон) загружен")
             self.lbl_mri.setText(Path(path).name)
             self.viewer.set_mri(self.mri)
-            self.status_bar.showMessage("МРТ наложен как фон.")
+            self.mri3d_viewer.set_mri(self.mri)
+            self.status_bar.showMessage("МРТ наложен как фон. Доступна вкладка «МРТ 3D».")
         else:
             QMessageBox.critical(self, "Ошибка", "Не удалось загрузить МРТ!")
             self.status_bar.showMessage("Ошибка загрузки МРТ.")
@@ -937,6 +1518,7 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("Ошибка применения фильтра.")
             return
         self.viewer.update_ft_filter()
+        self.mri3d_viewer.set_ft(self.ft)
         if self.ft.v_max == 0:
             self.status_bar.showMessage(
                 f"Фильтр применён. В диапазоне {self.spin_fmin.value()}-{self.spin_fmax.value()} Гц нет данных."
@@ -947,6 +1529,7 @@ class MainWindow(QMainWindow):
     @pyqtSlot()
     def _reset_all(self):
         self.viewer.reset_all()
+        self.mri3d_viewer.reset()
         self.mri = MRI(); self.ft = FT(); self.sensors = Sensors()
         self._mask_path = None
         self.btn_meg.setText("1.  Загрузить ФТ + датчики")
@@ -985,6 +1568,7 @@ class MainWindow(QMainWindow):
             self._thread.quit()
             self._thread.wait(3000)
         self.viewer.cleanup()
+        self.mri3d_viewer.cleanup()
         super().closeEvent(event)
 
 
