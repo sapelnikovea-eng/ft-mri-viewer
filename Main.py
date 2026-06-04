@@ -19,7 +19,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout, QPushButton, QLabel, QFileDialog, QLineEdit,
     QStatusBar, QGroupBox, QProgressBar,
     QMessageBox, QFrame, QDoubleSpinBox, QStackedWidget,
-    QToolButton, QMenu, QSlider
+    QToolButton, QMenu, QSlider, QDialog, QDialogButtonBox,
+    QGridLayout, QCheckBox, QComboBox
 )
 from PyQt6.QtGui import QPalette, QColor, QMouseEvent, QPainter, QFont
 
@@ -81,20 +82,291 @@ class FTFilterWorker(QObject):
     progress = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, ft: FT, fmin: float, fmax: float):
+    def __init__(self, ft: FT, params: dict):
         super().__init__()
         self._ft = ft
-        self.fmin = fmin
-        self.fmax = fmax
+        self._params = params
 
     @pyqtSlot()
     def run(self):
         try:
-            self.progress.emit(f"Применение фильтра {self.fmin}-{self.fmax} Гц...")
-            self._ft.update_power_grid(self.fmin, self.fmax)
+            p = self._params
+            self.progress.emit(
+                f"Применение фильтра {p['fmin']:.1f}–{p['fmax']:.1f} Гц..."
+            )
+            self._ft.update_power_grid(
+                fmin               = p["fmin"],
+                fmax               = p["fmax"],
+                powerline          = p.get("powerline", 0.0),
+                quality            = p.get("quality", 0.0),
+                ampmin             = p.get("ampmin", 0.0),
+                ampmax             = p.get("ampmax", 0.0),
+                discard_amp_min    = p.get("discard_amp_min", False),
+                discard_amp_max    = p.get("discard_amp_max", False),
+                powmin             = p.get("powmin", 0.0),
+                powmax             = p.get("powmax", 0.0),
+                discard_pow_min    = p.get("discard_pow_min", False),
+                discard_pow_max    = p.get("discard_pow_max", False),
+                ampsum_min         = p.get("ampsum_min", 0.0),
+                ampsum_max         = p.get("ampsum_max", 0.0),
+                discard_ampsum_min = p.get("discard_ampsum_min", False),
+                discard_ampsum_max = p.get("discard_ampsum_max", False),
+                powsum_min         = p.get("powsum_min", 0.0),
+                powsum_max         = p.get("powsum_max", 0.0),
+                discard_powsum_min = p.get("discard_powsum_min", False),
+                discard_powsum_max = p.get("discard_powsum_max", False),
+                view_mode          = p.get("view_mode", "power"),
+            )
             self.finished.emit(True, "")
         except Exception as exc:
             self.finished.emit(False, str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FilterDialog — отдельное окно управления всеми фильтрами ФТ
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FilterDialog(QDialog):
+    """
+    Компактное плавающее окно с кнопками для всех фильтров update_power_grid:
+      1. Полоса частот (fmin / fmax)
+      2. Notch — сетевая помеха (powerline)
+      3. Качество сигнала (quality)
+      4. Амплитуда (ampmin / ampmax + discard)
+      5. Мощность (powmin / powmax + discard)
+      6. Сумма амплитуд по вокселю (ampsum_min / ampsum_max + discard)
+      7. Сумма мощностей по вокселю (powsum_min / powsum_max + discard)
+      8. Режим отображения (power / amplitude)
+    """
+
+    # Сигнал: передаёт все параметры фильтра в MainWindow
+    apply_requested = pyqtSignal(dict)
+    reset_requested = pyqtSignal()
+
+    _BTN_STYLE = """
+        QPushButton {{
+            background:{bg}; color:#fff;
+            border:none; border-radius:5px;
+            font-size:12px; font-weight:500;
+            padding:0 10px; height:30px;
+        }}
+        QPushButton:hover {{ background:{bg}cc; }}
+        QPushButton:disabled {{ background:#3a3a3a; color:#555; }}
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Фильтры ФТ")
+        self.setFixedWidth(380)
+        self.setWindowFlags(
+            Qt.WindowType.Window |
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.WindowCloseButtonHint
+        )
+        self._build_ui()
+        self._apply_style()
+
+    # ── Построение UI ─────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
+
+        # ── 1. Полоса частот ──────────────────────────────────────────────
+        grp1 = QGroupBox("1. Полоса частот (Гц)")
+        g1 = QGridLayout(grp1); g1.setSpacing(6)
+        g1.addWidget(QLabel("Min:"), 0, 0)
+        self.spin_fmin = QDoubleSpinBox(); self.spin_fmin.setRange(0, 10000); self.spin_fmin.setValue(1.0); self.spin_fmin.setDecimals(1)
+        g1.addWidget(self.spin_fmin, 0, 1)
+        g1.addWidget(QLabel("Max:"), 0, 2)
+        self.spin_fmax = QDoubleSpinBox(); self.spin_fmax.setRange(0, 10000); self.spin_fmax.setValue(100.0); self.spin_fmax.setDecimals(1)
+        g1.addWidget(self.spin_fmax, 0, 3)
+        root.addWidget(grp1)
+
+        # ── 2. Notch (сетевая помеха) ─────────────────────────────────────
+        grp2 = QGroupBox("2. Notch-фильтр (сетевая помеха)")
+        g2 = QGridLayout(grp2); g2.setSpacing(6)
+        g2.addWidget(QLabel("Частота (Гц):"), 0, 0)
+        self.spin_powerline = QDoubleSpinBox(); self.spin_powerline.setRange(0, 1000); self.spin_powerline.setValue(50.0); self.spin_powerline.setDecimals(1)
+        g2.addWidget(self.spin_powerline, 0, 1)
+        self.chk_notch = QCheckBox("Включить notch")
+        self.chk_notch.setChecked(False)
+        g2.addWidget(self.chk_notch, 0, 2, 1, 2)
+        root.addWidget(grp2)
+
+        # ── 3. Качество сигнала ───────────────────────────────────────────
+        grp3 = QGroupBox("3. Минимальное качество сигнала")
+        g3 = QGridLayout(grp3); g3.setSpacing(6)
+        g3.addWidget(QLabel("Quality ≥:"), 0, 0)
+        self.spin_quality = QDoubleSpinBox(); self.spin_quality.setRange(0, 1); self.spin_quality.setValue(0.0); self.spin_quality.setDecimals(3); self.spin_quality.setSingleStep(0.01)
+        g3.addWidget(self.spin_quality, 0, 1)
+        root.addWidget(grp3)
+
+        # ── 4. Порог сырых амплитуд ───────────────────────────────────────
+        grp4 = QGroupBox("4. Порог сырых амплитуд")
+        g4 = QGridLayout(grp4); g4.setSpacing(6)
+        g4.addWidget(QLabel("Min:"), 0, 0)
+        self.spin_ampmin = QDoubleSpinBox(); self.spin_ampmin.setRange(0, 1e9); self.spin_ampmin.setValue(0.0); self.spin_ampmin.setDecimals(2)
+        g4.addWidget(self.spin_ampmin, 0, 1)
+        self.chk_discard_amp_min = QCheckBox("Отброс")
+        g4.addWidget(self.chk_discard_amp_min, 0, 2)
+        g4.addWidget(QLabel("Max:"), 1, 0)
+        self.spin_ampmax = QDoubleSpinBox(); self.spin_ampmax.setRange(0, 1e9); self.spin_ampmax.setValue(0.0); self.spin_ampmax.setDecimals(2)
+        g4.addWidget(self.spin_ampmax, 1, 1)
+        self.chk_discard_amp_max = QCheckBox("Отброс")
+        g4.addWidget(self.chk_discard_amp_max, 1, 2)
+        root.addWidget(grp4)
+
+        # ── 5. Порог сырых мощностей ──────────────────────────────────────
+        grp5 = QGroupBox("5. Порог сырых мощностей")
+        g5 = QGridLayout(grp5); g5.setSpacing(6)
+        g5.addWidget(QLabel("Min:"), 0, 0)
+        self.spin_powmin = QDoubleSpinBox(); self.spin_powmin.setRange(0, 1e12); self.spin_powmin.setValue(0.0); self.spin_powmin.setDecimals(2)
+        g5.addWidget(self.spin_powmin, 0, 1)
+        self.chk_discard_pow_min = QCheckBox("Отброс")
+        g5.addWidget(self.chk_discard_pow_min, 0, 2)
+        g5.addWidget(QLabel("Max:"), 1, 0)
+        self.spin_powmax = QDoubleSpinBox(); self.spin_powmax.setRange(0, 1e12); self.spin_powmax.setValue(0.0); self.spin_powmax.setDecimals(2)
+        g5.addWidget(self.spin_powmax, 1, 1)
+        self.chk_discard_pow_max = QCheckBox("Отброс")
+        g5.addWidget(self.chk_discard_pow_max, 1, 2)
+        root.addWidget(grp5)
+
+        # ── 6. Порог суммы амплитуд по вокселю ───────────────────────────
+        grp6 = QGroupBox("6. Сумма амплитуд² по вокселю")
+        g6 = QGridLayout(grp6); g6.setSpacing(6)
+        g6.addWidget(QLabel("Min:"), 0, 0)
+        self.spin_ampsum_min = QDoubleSpinBox(); self.spin_ampsum_min.setRange(0, 1e12); self.spin_ampsum_min.setValue(0.0); self.spin_ampsum_min.setDecimals(2)
+        g6.addWidget(self.spin_ampsum_min, 0, 1)
+        self.chk_discard_ampsum_min = QCheckBox("Отброс")
+        g6.addWidget(self.chk_discard_ampsum_min, 0, 2)
+        g6.addWidget(QLabel("Max:"), 1, 0)
+        self.spin_ampsum_max = QDoubleSpinBox(); self.spin_ampsum_max.setRange(0, 1e12); self.spin_ampsum_max.setValue(0.0); self.spin_ampsum_max.setDecimals(2)
+        g6.addWidget(self.spin_ampsum_max, 1, 1)
+        self.chk_discard_ampsum_max = QCheckBox("Отброс")
+        g6.addWidget(self.chk_discard_ampsum_max, 1, 2)
+        root.addWidget(grp6)
+
+        # ── 7. Порог суммы мощностей по вокселю ──────────────────────────
+        grp7 = QGroupBox("7. Сумма мощностей по вокселю")
+        g7 = QGridLayout(grp7); g7.setSpacing(6)
+        g7.addWidget(QLabel("Min:"), 0, 0)
+        self.spin_powsum_min = QDoubleSpinBox(); self.spin_powsum_min.setRange(0, 1e12); self.spin_powsum_min.setValue(0.0); self.spin_powsum_min.setDecimals(2)
+        g7.addWidget(self.spin_powsum_min, 0, 1)
+        self.chk_discard_powsum_min = QCheckBox("Отброс")
+        g7.addWidget(self.chk_discard_powsum_min, 0, 2)
+        g7.addWidget(QLabel("Max:"), 1, 0)
+        self.spin_powsum_max = QDoubleSpinBox(); self.spin_powsum_max.setRange(0, 1e12); self.spin_powsum_max.setValue(0.0); self.spin_powsum_max.setDecimals(2)
+        g7.addWidget(self.spin_powsum_max, 1, 1)
+        self.chk_discard_powsum_max = QCheckBox("Отброс")
+        g7.addWidget(self.chk_discard_powsum_max, 1, 2)
+        root.addWidget(grp7)
+
+        # ── 8. Режим отображения ──────────────────────────────────────────
+        grp8 = QGroupBox("8. Режим отображения")
+        g8 = QHBoxLayout(grp8); g8.setSpacing(8)
+        g8.addWidget(QLabel("Показывать:"))
+        self.combo_view_mode = QComboBox()
+        self.combo_view_mode.addItem("Мощность", "power")
+        self.combo_view_mode.addItem("Амплитуда", "amplitude")
+        g8.addWidget(self.combo_view_mode)
+        g8.addStretch()
+        root.addWidget(grp8)
+
+        # ── Кнопки действий ──────────────────────────────────────────────
+        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
+
+        self.btn_apply = QPushButton("▶  Применить все фильтры")
+        self.btn_apply.setFixedHeight(36)
+        self.btn_apply.setStyleSheet(self._BTN_STYLE.format(bg="#2196F3"))
+        self.btn_apply.clicked.connect(self._on_apply)
+        btn_row.addWidget(self.btn_apply)
+
+        self.btn_reset_filters = QPushButton("✕  Сбросить")
+        self.btn_reset_filters.setFixedHeight(36)
+        self.btn_reset_filters.setStyleSheet(self._BTN_STYLE.format(bg="#555555"))
+        self.btn_reset_filters.clicked.connect(self._on_reset_filters)
+        btn_row.addWidget(self.btn_reset_filters)
+
+        root.addLayout(btn_row)
+
+    def _apply_style(self):
+        self.setStyleSheet("""
+            QDialog, QWidget { background:#1e1e1e; color:#e0e0e0; }
+            QGroupBox {
+                border:1px solid #3a3a3a; border-radius:6px;
+                font-size:11px; color:#888;
+                padding-top:6px; margin-top:8px;
+            }
+            QGroupBox::title { subcontrol-origin:margin; left:8px; }
+            QDoubleSpinBox {
+                background:#2a2a2a; border:1px solid #444;
+                border-radius:4px; color:#e0e0e0; padding:2px 4px;
+                min-width:70px;
+            }
+            QCheckBox { font-size:11px; color:#aaa; }
+            QCheckBox::indicator { width:14px; height:14px; }
+            QLabel { font-size:12px; }
+            QComboBox {
+                background:#2a2a2a; border:1px solid #444;
+                border-radius:4px; color:#e0e0e0; padding:2px 6px;
+            }
+        """)
+
+    # ── Слоты ─────────────────────────────────────────────────────────────────
+
+    def _on_apply(self):
+        params = dict(
+            fmin             = self.spin_fmin.value(),
+            fmax             = self.spin_fmax.value(),
+            powerline        = self.spin_powerline.value() if self.chk_notch.isChecked() else 0.0,
+            quality          = self.spin_quality.value(),
+            ampmin           = self.spin_ampmin.value(),
+            ampmax           = self.spin_ampmax.value(),
+            discard_amp_min  = self.chk_discard_amp_min.isChecked(),
+            discard_amp_max  = self.chk_discard_amp_max.isChecked(),
+            powmin           = self.spin_powmin.value(),
+            powmax           = self.spin_powmax.value(),
+            discard_pow_min  = self.chk_discard_pow_min.isChecked(),
+            discard_pow_max  = self.chk_discard_pow_max.isChecked(),
+            ampsum_min       = self.spin_ampsum_min.value(),
+            ampsum_max       = self.spin_ampsum_max.value(),
+            discard_ampsum_min = self.chk_discard_ampsum_min.isChecked(),
+            discard_ampsum_max = self.chk_discard_ampsum_max.isChecked(),
+            powsum_min       = self.spin_powsum_min.value(),
+            powsum_max       = self.spin_powsum_max.value(),
+            discard_powsum_min = self.chk_discard_powsum_min.isChecked(),
+            discard_powsum_max = self.chk_discard_powsum_max.isChecked(),
+            view_mode        = self.combo_view_mode.currentData(),
+        )
+        if params["fmin"] >= params["fmax"]:
+            QMessageBox.warning(self, "Ошибка", "Min частота должна быть меньше Max!")
+            return
+        self.apply_requested.emit(params)
+
+    def _on_reset_filters(self):
+        """Сбрасывает все поля диалога к значениям по умолчанию."""
+        self.spin_fmin.setValue(1.0)
+        self.spin_fmax.setValue(100.0)
+        self.spin_powerline.setValue(50.0)
+        self.chk_notch.setChecked(False)
+        self.spin_quality.setValue(0.0)
+        for sp in (self.spin_ampmin, self.spin_ampmax,
+                   self.spin_powmin, self.spin_powmax,
+                   self.spin_ampsum_min, self.spin_ampsum_max,
+                   self.spin_powsum_min, self.spin_powsum_max):
+            sp.setValue(0.0)
+        for chk in (self.chk_discard_amp_min, self.chk_discard_amp_max,
+                    self.chk_discard_pow_min, self.chk_discard_pow_max,
+                    self.chk_discard_ampsum_min, self.chk_discard_ampsum_max,
+                    self.chk_discard_powsum_min, self.chk_discard_powsum_max):
+            chk.setChecked(False)
+        self.combo_view_mode.setCurrentIndex(0)
+        self.reset_requested.emit()
+
+    def set_enabled_apply(self, enabled: bool):
+        self.btn_apply.setEnabled(enabled)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -386,7 +658,7 @@ class MRI3DViewer(QWidget):
 
         # Множитель контура — вводится вручную, применяется по Enter
         right_layout.addSpacing(8)
-        lbl_mult = QLabel("Множитель контура")
+        lbl_mult = QLabel("Фильтр по яркости. мозг - 1.74")
         lbl_mult.setStyleSheet("color:#aaa;font-size:11px;")
         lbl_mult.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         lbl_mult.setWordWrap(True)
@@ -734,6 +1006,7 @@ class MRI3DViewer(QWidget):
                 show_scalar_bar=False,
                 ambient=0.4,
             )
+
             try:
                 edges = slc.extract_feature_edges(
                     boundary_edges=True, feature_edges=False,
@@ -951,27 +1224,53 @@ class Viewer(QWidget):
 
     def _draw_sagittal(self, cx, cy, cz):
         self.plotter.subplot(0, 0)
+
+        # 1. Слой МРТ (Фон)
         if self.mri is not None:
             mri_iy = int(np.argmin(np.abs(self.mri.y_vals - cy)))
             mri_cy = self.mri.y_vals[mri_iy]
             sag_mri = pv.RectilinearGrid(self.mri.x_vals, np.array([mri_cy]), self.mri.z_vals)
             sag_mri.point_data["MRI"] = self.mri.mri_data[:, mri_iy, :].flatten(order="F")
             self.plotter.add_mesh(sag_mri, scalars="MRI", cmap="gray", name="sag_mri",
-                                  show_scalar_bar=False, pickable=True)
+                                  show_scalar_bar=False, pickable=True, lighting=False)
         else:
             self.plotter.remove_actor("sag_mri")
+
+        # 2. Слой данных (Оверлей) - ИСПОЛЬЗУЕМ CELL_DATA
         nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
         raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[:, self.iy, :]
-        sag_meg = pv.RectilinearGrid(self.ft.ft_x, np.array([cy]), self.ft.ft_z)
-        sag_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._ft_slice_mesh(sag_meg, "LogPower")
-        if threshed.n_points > 0:
-            self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
-                                  clim=[self.log_min, self.log_max], name="sag_meg",
-                                  show_scalar_bar=False, pickable=True, opacity=0.8)
+
+        # Вычисляем физические границы вокселей (bounds)
+        dx = (self.ft.ft_x[1] - self.ft.ft_x[0]) if nx > 1 else 1.0
+        dz = (self.ft.ft_z[1] - self.ft.ft_z[0]) if nz > 1 else 1.0
+
+        bx = np.append(self.ft.ft_x - dx / 2.0, self.ft.ft_x[-1] + dx / 2.0)
+        bz = np.append(self.ft.ft_z - dz / 2.0, self.ft.ft_z[-1] + dz / 2.0)
+        by = np.array([cy - dx / 2.0, cy + dx / 2.0])  # Толщина слоя по Y (1 ячейка)
+
+        sag_meg = pv.RectilinearGrid(bx, by, bz)
+        sag_meg.cell_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
+
+        thresh_value = self.log_min + 0.35 * (self.log_max - self.log_min)
+        threshed = sag_meg.threshold(thresh_value, scalars="LogPower")
+
+        if threshed.n_cells > 0:  # <-- Теперь проверяем ячейки, а не точки
+            self.plotter.add_mesh(
+                threshed,
+                scalars="LogPower",
+                cmap="hot",
+                clim=[thresh_value, self.log_max],
+                name="sag_meg",
+                show_scalar_bar=False,
+                pickable=True,
+                opacity=0.8,
+                lighting=False
+            )
         else:
             self.plotter.remove_actor("sag_meg")
+
+        # Прицел и прочее
         cross_y = cy + 1.0
         x_min, x_max = self.ft.ft_x[0], self.ft.ft_x[-1]
         z_min, z_max = self.ft.ft_z[0], self.ft.ft_z[-1]
@@ -981,11 +1280,21 @@ class Viewer(QWidget):
                               color="cyan", name="sag_h", line_width=2)
         self.plotter.add_text(f"Y: {cy:.1f} mm", name="sag_coord",
                               color="#888888", font_size=7, position="upper_left")
+        # Сагиттальный: камера с +Y, up=Z
+        # Вертикаль экрана = Z: верх=S, низ=I
+        # Горизонталь экрана = X: лево=+X, право=-X
+        # В МЭГ-координатах +X обычно = правое полушарие (R)
+        self.plotter.add_text("S", name="sag_lbl_top",    color="yellow", font_size=9, position="upper_edge")
+        self.plotter.add_text("I", name="sag_lbl_bot",    color="yellow", font_size=9, position="lower_edge")
+        self.plotter.add_text("A", name="sag_lbl_left",   color="yellow", font_size=9, position="left_edge")
+        self.plotter.add_text("P", name="sag_lbl_right",  color="yellow", font_size=9, position="right_edge")
+
         if self.sensors_obj is not None:
             sag_sensors = self.sensors_obj.project_to_plane(axis='y', coord=cy)
             if sag_sensors is not None:
                 self.plotter.add_mesh(sag_sensors, color="cyan", name="sensors_2d_sag",
-                                      render_points_as_spheres=True, point_size=5, pickable=False)
+                                      render_points_as_spheres=True, point_size=5, pickable=False, lighting=False)
+
         if self.first_render:
             self.plotter.camera.position = (cx, cy + 500, cz)
             self.plotter.camera.focal_point = (cx, cy, cz)
@@ -995,27 +1304,51 @@ class Viewer(QWidget):
 
     def _draw_coronal(self, cx, cy, cz):
         self.plotter.subplot(0, 1)
+
+        # 1. Слой МРТ (Фон)
         if self.mri is not None:
             mri_ix = int(np.argmin(np.abs(self.mri.x_vals - cx)))
             mri_cx = self.mri.x_vals[mri_ix]
             cor_mri = pv.RectilinearGrid(np.array([mri_cx]), self.mri.y_vals, self.mri.z_vals)
             cor_mri.point_data["MRI"] = self.mri.mri_data[mri_ix, :, :].flatten(order="F")
             self.plotter.add_mesh(cor_mri, scalars="MRI", cmap="gray", name="cor_mri",
-                                  show_scalar_bar=False, pickable=True)
+                                  show_scalar_bar=False, pickable=True, lighting=False)
         else:
             self.plotter.remove_actor("cor_mri")
+
+        # 2. Слой данных (Оверлей)
         nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
         raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[self.ix, :, :]
-        cor_meg = pv.RectilinearGrid(np.array([cx]), self.ft.ft_y, self.ft.ft_z)
-        cor_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._ft_slice_mesh(cor_meg, "LogPower")
-        if threshed.n_points > 0:
-            self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
-                                  clim=[self.log_min, self.log_max], name="cor_meg",
-                                  show_scalar_bar=False, pickable=True, opacity=0.8)
+
+        dy = (self.ft.ft_y[1] - self.ft.ft_y[0]) if ny > 1 else 1.0
+        dz = (self.ft.ft_z[1] - self.ft.ft_z[0]) if nz > 1 else 1.0
+
+        bx = np.array([cx - dy / 2.0, cx + dy / 2.0])
+        by = np.append(self.ft.ft_y - dy / 2.0, self.ft.ft_y[-1] + dy / 2.0)
+        bz = np.append(self.ft.ft_z - dz / 2.0, self.ft.ft_z[-1] + dz / 2.0)
+
+        cor_meg = pv.RectilinearGrid(bx, by, bz)
+        cor_meg.cell_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
+
+        thresh_value = self.log_min + 0.35 * (self.log_max - self.log_min)
+        threshed = cor_meg.threshold(thresh_value, scalars="LogPower")
+
+        if threshed.n_cells > 0:
+            self.plotter.add_mesh(
+                threshed,
+                scalars="LogPower",
+                cmap="hot",
+                clim=[thresh_value, self.log_max],
+                name="cor_meg",
+                show_scalar_bar=False,
+                pickable=True,
+                opacity=0.8,
+                lighting=False
+            )
         else:
             self.plotter.remove_actor("cor_meg")
+
         cross_x = cx - 1.0
         y_min, y_max = self.ft.ft_y[0], self.ft.ft_y[-1]
         z_min, z_max = self.ft.ft_z[0], self.ft.ft_z[-1]
@@ -1025,11 +1358,20 @@ class Viewer(QWidget):
                               color="cyan", name="cor_h", line_width=2)
         self.plotter.add_text(f"X: {cx:.1f} mm", name="cor_coord",
                               color="#888888", font_size=7, position="upper_left")
+        # Корональный: камера с -X, up=Z
+        # Вертикаль = Z: верх=S, низ=I
+        # Горизонталь = Y: камера смотрит в +X, right-hand → лево экрана = +Y = L (левое полушарие)
+        self.plotter.add_text("S", name="cor_lbl_top",   color="yellow", font_size=9, position="upper_edge")
+        self.plotter.add_text("I", name="cor_lbl_bot",   color="yellow", font_size=9, position="lower_edge")
+        self.plotter.add_text("L", name="cor_lbl_left",  color="yellow", font_size=9, position="left_edge")
+        self.plotter.add_text("R", name="cor_lbl_right", color="yellow", font_size=9, position="right_edge")
+
         if self.sensors_obj is not None:
             cor_sensors = self.sensors_obj.project_to_plane(axis='x', coord=cx)
             if cor_sensors is not None:
                 self.plotter.add_mesh(cor_sensors, color="cyan", name="sensors_2d_cor",
-                                      render_points_as_spheres=True, point_size=5, pickable=False)
+                                      render_points_as_spheres=True, point_size=5, pickable=False, lighting=False)
+
         if self.first_render:
             self.plotter.camera.position = (cx - 500, cy, cz)
             self.plotter.camera.focal_point = (cx, cy, cz)
@@ -1039,27 +1381,51 @@ class Viewer(QWidget):
 
     def _draw_axial(self, cx, cy, cz):
         self.plotter.subplot(1, 0)
+
+        # 1. Слой МРТ (Фон)
         if self.mri is not None:
             mri_iz = int(np.argmin(np.abs(self.mri.z_vals - cz)))
             mri_cz = self.mri.z_vals[mri_iz]
             axi_mri = pv.RectilinearGrid(self.mri.x_vals, self.mri.y_vals, np.array([mri_cz]))
             axi_mri.point_data["MRI"] = self.mri.mri_data[:, :, mri_iz].flatten(order="F")
             self.plotter.add_mesh(axi_mri, scalars="MRI", cmap="gray", name="axi_mri",
-                                  show_scalar_bar=False, pickable=True)
+                                  show_scalar_bar=False, pickable=True, lighting=False)
         else:
             self.plotter.remove_actor("axi_mri")
+
+        # 2. Слой данных (Оверлей)
         nx, ny, nz = len(self.ft.ft_x), len(self.ft.ft_y), len(self.ft.ft_z)
         raw_power = self.ft.ft_grid.point_data["Power"].reshape((nx, ny, nz), order="F")
         raw_slice = raw_power[:, :, self.iz]
-        axi_meg = pv.RectilinearGrid(self.ft.ft_x, self.ft.ft_y, np.array([cz]))
-        axi_meg.point_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
-        threshed = self._ft_slice_mesh(axi_meg, "LogPower")
-        if threshed.n_points > 0:
-            self.plotter.add_mesh(threshed, scalars="LogPower", cmap="hot",
-                                  clim=[self.log_min, self.log_max], name="axi_meg",
-                                  show_scalar_bar=False, pickable=True, opacity=0.8)
+
+        dx = (self.ft.ft_x[1] - self.ft.ft_x[0]) if nx > 1 else 1.0
+        dy = (self.ft.ft_y[1] - self.ft.ft_y[0]) if ny > 1 else 1.0
+
+        bx = np.append(self.ft.ft_x - dx / 2.0, self.ft.ft_x[-1] + dx / 2.0)
+        by = np.append(self.ft.ft_y - dy / 2.0, self.ft.ft_y[-1] + dy / 2.0)
+        bz = np.array([cz - dx / 2.0, cz + dx / 2.0])
+
+        axi_meg = pv.RectilinearGrid(bx, by, bz)
+        axi_meg.cell_data["LogPower"] = np.log10(raw_slice + 1e-15).flatten(order="F")
+
+        thresh_value = self.log_min + 0.35 * (self.log_max - self.log_min)
+        threshed = axi_meg.threshold(thresh_value, scalars="LogPower")
+
+        if threshed.n_cells > 0:
+            self.plotter.add_mesh(
+                threshed,
+                scalars="LogPower",
+                cmap="hot",
+                clim=[thresh_value, self.log_max],
+                name="axi_meg",
+                show_scalar_bar=False,
+                pickable=True,
+                opacity=0.8,
+                lighting=False
+            )
         else:
             self.plotter.remove_actor("axi_meg")
+
         cross_z = cz + 1.0
         x_min, x_max = self.ft.ft_x[0], self.ft.ft_x[-1]
         y_min, y_max = self.ft.ft_y[0], self.ft.ft_y[-1]
@@ -1069,11 +1435,20 @@ class Viewer(QWidget):
                               color="cyan", name="axi_h", line_width=2)
         self.plotter.add_text(f"Z: {cz:.1f} mm", name="axi_coord",
                               color="#888888", font_size=7, position="upper_left")
+        # Аксиальный: view_xy, up=(1,0,0)=+X
+        # Вертикаль = X: верх=+X=A (anterior), низ=-X=P (posterior)
+        # Горизонталь = Y: лево=+Y=L, право=-Y=R
+        self.plotter.add_text("A", name="axi_lbl_top",   color="yellow", font_size=9, position="upper_edge")
+        self.plotter.add_text("P", name="axi_lbl_bot",   color="yellow", font_size=9, position="lower_edge")
+        self.plotter.add_text("L", name="axi_lbl_left",  color="yellow", font_size=9, position="left_edge")
+        self.plotter.add_text("R", name="axi_lbl_right", color="yellow", font_size=9, position="right_edge")
+
         if self.sensors_obj is not None:
             axi_sensors = self.sensors_obj.project_to_plane(axis='z', coord=cz)
             if axi_sensors is not None:
                 self.plotter.add_mesh(axi_sensors, color="cyan", name="sensors_2d_axi",
-                                      render_points_as_spheres=True, point_size=5, pickable=False)
+                                      render_points_as_spheres=True, point_size=5, pickable=False, lighting=False)
+
         if self.first_render:
             self.plotter.view_xy()
             self.plotter.camera.up = (1, 0, 0)
@@ -1150,9 +1525,15 @@ class MainWindow(QMainWindow):
         self._mask_path: Optional[str] = None
         self._worker: Optional[QObject] = None
         self._thread: Optional[QThread] = None
+        self._last_filter_params: dict = {}
 
         self._build_ui()
         self._apply_dark_style()
+
+        # Создаём диалог фильтров один раз, показываем/скрываем по кнопке
+        self._filter_dialog = FilterDialog(self)
+        self._filter_dialog.apply_requested.connect(self._apply_filter_from_dialog)
+        self._filter_dialog.reset_requested.connect(self._reset_filter_view)
 
     def _build_ui(self):
         central = QWidget()
@@ -1171,7 +1552,7 @@ class MainWindow(QMainWindow):
         side_layout.setContentsMargins(16, 24, 16, 24)
         side_layout.setSpacing(12)
 
-        title = QLabel("ФТ Viewer\n+ МРТ Overlay")
+        title = QLabel("MRI-FTViewer")
         title.setObjectName("app_title")
         title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         side_layout.addWidget(title)
@@ -1215,8 +1596,8 @@ class MainWindow(QMainWindow):
         self.btn_view_mode.setText("🧠  ФТ / МРТ  ▾")
         self.btn_view_mode.setMenu(self._view_menu)
         self.btn_view_mode.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.btn_view_mode.setFixedHeight(36)
-        self.btn_view_mode.setMinimumWidth(220)
+        self.btn_view_mode.setFixedHeight(20)
+        self.btn_view_mode.setMinimumWidth(150)
         self.btn_view_mode.setStyleSheet("""
             QToolButton {
                 background: #2196F3; color: #fff;
@@ -1273,24 +1654,29 @@ class MainWindow(QMainWindow):
             self._view_coord_labels[key] = lbl_coord
         side_layout.addWidget(views_grp)
 
-        # ── Фильтр частот ───────────────────────────────────────────────
-        filter_grp = QGroupBox("Фильтр частот (Гц)")
-        filter_layout = QVBoxLayout(filter_grp)
-        row1 = QHBoxLayout()
-        row1.addWidget(QLabel("Min:"))
-        self.spin_fmin = QDoubleSpinBox()
-        self.spin_fmin.setRange(0, 1000); self.spin_fmin.setValue(1.0); self.spin_fmin.setDecimals(1)
-        row1.addWidget(self.spin_fmin)
-        row1.addWidget(QLabel("Max:"))
-        self.spin_fmax = QDoubleSpinBox()
-        self.spin_fmax.setRange(0, 1000); self.spin_fmax.setValue(100.0); self.spin_fmax.setDecimals(1)
-        row1.addWidget(self.spin_fmax)
-        filter_layout.addLayout(row1)
-        self.btn_apply_filter = self._make_btn("Применить фильтр", self.ACCENT_BLUE, self._apply_filter)
-        self.btn_apply_filter.setEnabled(False)
-        filter_layout.addWidget(self.btn_apply_filter)
-        side_layout.addWidget(filter_grp)
+        # ── Фильтры ФТ ──────────────────────────────────────────────────
+        filter_grp = QGroupBox("Фильтрация ФТ")
+        filter_layout = QVBoxLayout(filter_grp); filter_layout.setSpacing(6)
 
+        self.btn_open_filters = self._make_btn(
+            "⚙  Открыть фильтры…", self.ACCENT_BLUE, self._open_filter_dialog
+        )
+        self.btn_open_filters.setEnabled(False)
+        filter_layout.addWidget(self.btn_open_filters)
+
+        self.btn_apply_filter = self._make_btn(
+            "▶  Применить фильтр", "#37474f", self._apply_filter_quick
+        )
+        self.btn_apply_filter.setEnabled(False)
+        self.btn_apply_filter.setToolTip("Применить последние настройки фильтра из диалога")
+        filter_layout.addWidget(self.btn_apply_filter)
+
+        self.lbl_filter_summary = QLabel("Фильтр не настроен")
+        self.lbl_filter_summary.setStyleSheet("font-size:10px; color:#888; padding-left:4px;")
+        self.lbl_filter_summary.setWordWrap(True)
+        filter_layout.addWidget(self.lbl_filter_summary)
+
+        side_layout.addWidget(filter_grp)
         # ── Яркость среза источников ────────────────────────────────
         bright_grp = QGroupBox("Яркость источников")
         bright_layout = QVBoxLayout(bright_grp)
@@ -1368,7 +1754,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _make_btn(text: str, color: str, slot) -> QPushButton:
         btn = QPushButton(text)
-        btn.setFixedHeight(38)
+        btn.setFixedHeight(20)
         btn.setStyleSheet(
             f"QPushButton {{ background:{color}; color:#fff; border:none; border-radius:6px;"
             f" font-size:13px; font-weight:500; }}"
@@ -1447,7 +1833,9 @@ class MainWindow(QMainWindow):
         self.lbl_meg.setText(f"Датчики: {'✓' if worker.sensors_ok else '–'}")
         self.btn_mri.setEnabled(True)
         self.btn_apply_filter.setEnabled(True)
+        self.btn_open_filters.setEnabled(True)
         self.btn_reset.setEnabled(True)
+        self._filter_dialog.set_enabled_apply(True)
         self.status_bar.showMessage("ФТ загружена. Вы можете опционально загрузить МРТ.")
 
     @pyqtSlot()
@@ -1493,14 +1881,45 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"Маска выбрана: {short}")
 
     @pyqtSlot()
-    def _apply_filter(self):
-        fmin, fmax = self.spin_fmin.value(), self.spin_fmax.value()
-        if fmin >= fmax:
-            QMessageBox.warning(self, "Внимание", "Min частота должна быть меньше Max!")
+    def _open_filter_dialog(self):
+        """Открывает / показывает плавающее окно настройки фильтров."""
+        self._filter_dialog.show()
+        self._filter_dialog.raise_()
+        self._filter_dialog.activateWindow()
+
+    @pyqtSlot(dict)
+    def _apply_filter_from_dialog(self, params: dict):
+        """Слот: принимает параметры из FilterDialog и запускает фильтрацию."""
+        self._last_filter_params = params
+        fmin = params["fmin"]; fmax = params["fmax"]
+        summary_parts = [f"{fmin:.1f}–{fmax:.1f} Гц"]
+        if params.get("powerline"):
+            summary_parts.append(f"notch {params['powerline']:.0f} Гц")
+        if params.get("quality"):
+            summary_parts.append(f"quality≥{params['quality']:.2f}")
+        mode = "ампл." if params.get("view_mode") == "amplitude" else "мощн."
+        summary_parts.append(mode)
+        self.lbl_filter_summary.setText(" | ".join(summary_parts))
+        self._run_filter(params)
+
+    @pyqtSlot()
+    def _apply_filter_quick(self):
+        """Повторно применяет последние параметры фильтра без открытия диалога."""
+        if not self._last_filter_params:
+            self._open_filter_dialog()
             return
+        self._run_filter(self._last_filter_params)
+
+    @pyqtSlot()
+    def _apply_filter(self):
+        """Совместимый слот — вызывает диалог."""
+        self._open_filter_dialog()
+
+    def _run_filter(self, params: dict):
+        """Запускает FTFilterWorker с заданными параметрами."""
         self._set_busy(True)
-        self.status_bar.showMessage("Применение фильтра...")
-        self._worker = FTFilterWorker(self.ft, fmin, fmax)
+        self.status_bar.showMessage("Применение фильтра…")
+        self._worker = FTFilterWorker(self.ft, params)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -1509,6 +1928,11 @@ class MainWindow(QMainWindow):
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.start()
+
+    @pyqtSlot()
+    def _reset_filter_view(self):
+        """Сбрасывает подпись под кнопкой при сбросе диалога."""
+        self.lbl_filter_summary.setText("Фильтр не настроен")
 
     @pyqtSlot(bool, str)
     def _on_filter_done(self, ok: bool, msg: str):
@@ -1519,12 +1943,14 @@ class MainWindow(QMainWindow):
             return
         self.viewer.update_ft_filter()
         self.mri3d_viewer.set_ft(self.ft)
+        p = self._last_filter_params
+        fmin = p.get("fmin", "?"); fmax = p.get("fmax", "?")
         if self.ft.v_max == 0:
             self.status_bar.showMessage(
-                f"Фильтр применён. В диапазоне {self.spin_fmin.value()}-{self.spin_fmax.value()} Гц нет данных."
+                f"Фильтр применён. В диапазоне {fmin}–{fmax} Гц нет данных."
             )
         else:
-            self.status_bar.showMessage("Фильтр успешно применён.")
+            self.status_bar.showMessage(f"Фильтр применён: {fmin}–{fmax} Гц.")
 
     @pyqtSlot()
     def _reset_all(self):
@@ -1541,8 +1967,12 @@ class MainWindow(QMainWindow):
         self.lbl_mask.setStyleSheet("font-size:11px; color:#888; padding-left:4px;")
         for lbl in self._view_coord_labels.values():
             lbl.setText("—")
-        self.btn_mri.setEnabled(False)
+        self.btn_open_filters.setEnabled(False)
         self.btn_apply_filter.setEnabled(False)
+        self.lbl_filter_summary.setText("Фильтр не настроен")
+        self._last_filter_params = {}
+        self._filter_dialog.set_enabled_apply(False)
+        self.btn_mri.setEnabled(False)
         self.btn_reset.setEnabled(False)
         self.status_bar.showMessage("Сцена очищена.")
 
@@ -1559,9 +1989,9 @@ class MainWindow(QMainWindow):
         self.btn_meg.setEnabled(not busy)
         self.btn_mri.setEnabled(not busy and has_ft)
         self.btn_reset.setEnabled(not busy and has_ft)
+        self.btn_open_filters.setEnabled(not busy and has_ft)
         self.btn_apply_filter.setEnabled(not busy and has_ft)
-        self.spin_fmin.setEnabled(not busy)
-        self.spin_fmax.setEnabled(not busy)
+        self._filter_dialog.btn_apply.setEnabled(not busy and has_ft)
 
     def closeEvent(self, event):
         if self._thread is not None and self._thread.isRunning():
