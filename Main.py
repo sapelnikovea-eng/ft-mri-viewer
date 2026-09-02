@@ -25,10 +25,18 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QPalette, QColor, QMouseEvent, QPainter, QFont
 
 from pyvistaqt import QtInteractor
+from matplotlib.colors import LinearSegmentedColormap
 
 from mri import MRI
 from functional_tomogram import FT
 from Probe_sensors import Sensors
+
+
+# Синяя палитра для режима отображения "Частота" — по аналогии с "hot",
+# но в синих тонах: чёрный → тёмно-синий → голубой → белый.
+BLUE_FREQ_CMAP = LinearSegmentedColormap.from_list(
+    "blue_freq", ["#000000", "#001f4d", "#0059b3", "#00aaff", "#8be9ff", "#ffffff"]
+)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -136,7 +144,7 @@ class FilterDialog(QDialog):
       5. Мощность (powmin / powmax + discard)
       6. Сумма амплитуд по вокселю (ampsum_min / ampsum_max + discard)
       7. Сумма мощностей по вокселю (powsum_min / powsum_max + discard)
-      8. Режим отображения (power / amplitude)
+      8. Режим отображения (power / amplitude / frequency)
     """
 
     # Сигнал: передаёт все параметры фильтра в MainWindow
@@ -270,6 +278,7 @@ class FilterDialog(QDialog):
         self.combo_view_mode = QComboBox()
         self.combo_view_mode.addItem("Мощность", "power")
         self.combo_view_mode.addItem("Амплитуда", "amplitude")
+        self.combo_view_mode.addItem("Частота", "frequency")
         g8.addWidget(self.combo_view_mode)
         g8.addStretch()
         root.addWidget(grp8)
@@ -521,6 +530,7 @@ class MRI3DViewer(QWidget):
         self._mri: Optional[MRI] = None
         self._ft = None
         self._sensors_mesh = None
+        self._view_mode = "power"
         self._iso_value: float = 80
         self._show_iso     = True
         self._show_slices  = False
@@ -744,6 +754,12 @@ class MRI3DViewer(QWidget):
         if self._mri is not None:
             self._redraw_overlays()
 
+    def set_view_mode(self, view_mode: str):
+        """Переключает палитру источников (power/amplitude — 'hot', frequency — синяя)."""
+        self._view_mode = view_mode or "power"
+        if self._mri is not None:
+            self._redraw_overlays()
+
     def set_sensors(self, sensors):
         """Загрузка датчиков — перерисовывает только шлем."""
         self._sensors_mesh = sensors.sensors_mesh if sensors is not None else None
@@ -754,6 +770,7 @@ class MRI3DViewer(QWidget):
         self._mri = None
         self._cached_iso_mesh = None
         self._cached_grid_data = None
+        self._view_mode = "power"
         self._plotter.clear()
         self._placeholder.setVisible(True)
         self._body_widget.setVisible(False)
@@ -949,7 +966,7 @@ class MRI3DViewer(QWidget):
             self._plotter.add_mesh(
                 ft.voxels_mesh,
                 scalars="LogPower",
-                cmap="hot",
+                cmap=(BLUE_FREQ_CMAP if self._view_mode == "frequency" else "hot"),
                 clim=[log_min, log_max],
                 opacity=0.8,
                 name="ft_cloud",
@@ -1097,6 +1114,7 @@ class Viewer(QWidget):
         self.first_render = True
         self._is_2d_drag = False
         self.brightness_pct: float = 95.0  # % — верхняя граница clim (90–100)
+        self.view_mode: str = "power"
 
         self._build_ui()
 
@@ -1180,9 +1198,17 @@ class Viewer(QWidget):
         self.log_max = self.log_min = None
         self.update_view()
 
+    def set_view_mode(self, view_mode: str):
+        """Переключает палитру (power/amplitude — 'hot', frequency — синяя)."""
+        self.view_mode = view_mode or "power"
+
+    def _current_cmap(self):
+        return BLUE_FREQ_CMAP if self.view_mode == "frequency" else "hot"
+
     def reset_all(self):
         self.ft = self.mri = self.ft_sensors = self.sensors_obj = None
         self.log_max = self.log_min = None
+        self.view_mode = "power"
         self.plotter.clear()
         gc.collect()
 
@@ -1259,7 +1285,7 @@ class Viewer(QWidget):
             self.plotter.add_mesh(
                 threshed,
                 scalars="LogPower",
-                cmap="hot",
+                cmap=self._current_cmap(),
                 clim=[thresh_value, self.log_max],
                 name="sag_meg",
                 show_scalar_bar=False,
@@ -1338,7 +1364,7 @@ class Viewer(QWidget):
             self.plotter.add_mesh(
                 threshed,
                 scalars="LogPower",
-                cmap="hot",
+                cmap=self._current_cmap(),
                 clim=[thresh_value, self.log_max],
                 name="cor_meg",
                 show_scalar_bar=False,
@@ -1415,7 +1441,7 @@ class Viewer(QWidget):
             self.plotter.add_mesh(
                 threshed,
                 scalars="LogPower",
-                cmap="hot",
+                cmap=self._current_cmap(),
                 clim=[thresh_value, self.log_max],
                 name="axi_meg",
                 show_scalar_bar=False,
@@ -1470,7 +1496,7 @@ class Viewer(QWidget):
             pows = self.ft.voxels_mesh.point_data["Power"]
             self.ft.voxels_mesh.point_data["LogPower"] = np.log10(pows + 1e-15)
             self.plotter.add_mesh(
-                self.ft.voxels_mesh, scalars="LogPower", cmap="hot",
+                self.ft.voxels_mesh, scalars="LogPower", cmap=self._current_cmap(),
                 clim=[self.log_min, self.log_max], opacity=0.8,
                 name="ft_3d", show_scalar_bar=False,
             )
@@ -1479,7 +1505,7 @@ class Viewer(QWidget):
         if self.ft_sensors is not None:
             self.plotter.add_mesh(self.ft_sensors, color="cyan", name="sensors_3d",
                                   render_points_as_spheres=True, point_size=8, opacity=0.8)
-        self.plotter.add_text("2×click — выбрать точку", name="3d_hint",
+        self.plotter.add_text(" 3D вид — выбрать точку", name="3d_hint",
                               color="#555555", font_size=7, position="upper_left")
         if self.first_render:
             self.plotter.view_isometric()
@@ -1897,9 +1923,12 @@ class MainWindow(QMainWindow):
             summary_parts.append(f"notch {params['powerline']:.0f} Гц")
         if params.get("quality"):
             summary_parts.append(f"quality≥{params['quality']:.2f}")
-        mode = "ампл." if params.get("view_mode") == "amplitude" else "мощн."
-        summary_parts.append(mode)
+        view_mode = params.get("view_mode", "power")
+        mode_labels = {"power": "мощн.", "amplitude": "ампл.", "frequency": "частота"}
+        summary_parts.append(mode_labels.get(view_mode, "мощн."))
         self.lbl_filter_summary.setText(" | ".join(summary_parts))
+        self.viewer.set_view_mode(view_mode)
+        self.mri3d_viewer.set_view_mode(view_mode)
         self._run_filter(params)
 
     @pyqtSlot()

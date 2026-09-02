@@ -301,7 +301,7 @@ class FT:
                           discard_ampsum_min=False, discard_ampsum_max=False,
                           powsum_min=0.0, powsum_max=0.0,
                           discard_powsum_min=False, discard_powsum_max=False,
-                          view_mode='power'):  # Выбор ветки для отрисовки: 'power' или 'amplitude'
+                          view_mode='power'):  # Выбор ветки для отрисовки: 'power', 'amplitude' или 'frequency'
 
         shape = (len(self.ft_x), len(self.ft_y), len(self.ft_z))
         n_total = shape[0] * shape[1] * shape[2]
@@ -381,6 +381,24 @@ class FT:
         if len(cellsp) > 0:
             np.add.at(powsums, cellsp[:, 2].astype(int), cellsp[:, 4])
 
+        # ── 5а. Доминирующая частота на воксель — режим 'frequency' ──
+        # Если в воксель попадает несколько частот, берём частоту компоненты
+        # с максимальной мощностью (а не средневзвешенное значение).
+        freq_dominant_full = np.zeros(max_idx_p)
+        if len(cellsp) > 0:
+            voxel_ids = cellsp[:, 2].astype(int)
+            freqs = cellsp[:, 1]
+            powers = cellsp[:, 4]
+            # Сортируем сначала по вокселю, затем по мощности (по возрастанию) —
+            # тогда для каждого вокселя последняя запись в группе имеет максимальную мощность.
+            order = np.lexsort((powers, voxel_ids))
+            sorted_voxel = voxel_ids[order]
+            # Индекс последнего вхождения каждого вокселя в отсортированном массиве
+            _, first_idx_rev = np.unique(sorted_voxel[::-1], return_index=True)
+            last_idx = len(sorted_voxel) - 1 - first_idx_rev
+            best_rows = order[last_idx]
+            freq_dominant_full[voxel_ids[best_rows]] = freqs[best_rows]
+
         # Извлекаем только активные воксели и их суммы
         uniqa = np.unique(cellsa[:, 2].astype(int)) if len(cellsa) > 0 else np.array([], dtype=int)
         uniqp = np.unique(cellsp[:, 2].astype(int)) if len(cellsp) > 0 else np.array([], dtype=int)
@@ -426,6 +444,11 @@ class FT:
         if view_mode == 'amplitude':
             target_indices = uniqa - 1
             target_vals = amps_vals
+        elif view_mode == 'frequency':
+            # Воксели те же, что и в ветке мощности (после порогов/отбросов по сумме мощности),
+            # но значение — доминирующая (наиболее мощная) частота, а не сумма мощности.
+            target_indices = uniqp - 1
+            target_vals = freq_dominant_full[uniqp]
         else:
             target_indices = uniqp - 1
             target_vals = pows_vals
